@@ -25,14 +25,19 @@ import {
   GROUP_LABELS,
   CONFIDENCE_NOTE,
   currency,
+  currency2,
   estimateCsv,
   leveledBid,
   lineAmount,
+  measuredAmount,
   rollup,
   sumBaselineGroup,
   sumGroup,
   missingGcLines,
+  withEditedMeasurement,
+  type MeasurementField,
 } from '@/utils/estimateMath';
+import { exportEstimateExecutivePDF } from '@/utils/estimateExecutivePdf';
 
 interface EstimateRecord {
   id: string;
@@ -92,6 +97,52 @@ const KIND_LABEL: Record<string, string> = {
 const confBadge = (c: string) =>
   c === 'A' ? 'default' : c === 'REVIEW' || c === 'D' ? 'destructive' : 'secondary';
 
+function EstimateNumberInput({
+  value,
+  onCommit,
+  className,
+  placeholder,
+  ariaLabel,
+}: {
+  value: number | null;
+  onCommit: (raw: string) => void;
+  className?: string;
+  placeholder?: string;
+  ariaLabel: string;
+}) {
+  const display = value == null ? '' : String(value);
+  const [draft, setDraft] = useState(display);
+  useEffect(() => setDraft(display), [display]);
+
+  const commit = () => {
+    if (draft === display) return;
+    const parsed = draft.trim() === '' ? null : Number(draft);
+    if (parsed !== null && (!Number.isFinite(parsed) || parsed < 0)) {
+      setDraft(display);
+      toast.error('Enter a valid, non-negative number.');
+      return;
+    }
+    onCommit(draft);
+  };
+
+  return (
+    <Input
+      aria-label={ariaLabel}
+      className={className}
+      type="number"
+      step="0.001"
+      min="0"
+      value={draft}
+      placeholder={placeholder}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur();
+      }}
+    />
+  );
+}
+
 export default function EstimateDashboard() {
   const { id } = useParams<{ id: string }>();
   const [est, setEst] = useState<EstimateRecord | null>(null);
@@ -104,6 +155,17 @@ export default function EstimateDashboard() {
   const [bpMode, setBpMode] = useState<BidPlannerMode | null>(null);
   const [planScheduleOpen, setPlanScheduleOpen] = useState(false);
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
+  const [addLineOpen, setAddLineOpen] = useState(false);
+  const [addingLine, setAddingLine] = useState(false);
+  const [newLine, setNewLine] = useState({
+    group_key: 'building',
+    section_name: 'General',
+    name: '',
+    quantity: '1',
+    unit: 'LS',
+    unit_cost: '',
+    basis: '',
+  });
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -180,13 +242,75 @@ export default function EstimateDashboard() {
   const saveOverride = async (line: EstimateLine, raw: string) => {
     const value = raw.trim() === '' ? null : Number(raw);
     setLines((prev) => prev.map((l) => (l.id === line.id ? { ...l, override_amount: value } : l)));
-    await supabase.from('estimate_lines').update({ override_amount: value }).eq('id', line.id);
+    const { error } = await supabase.from('estimate_lines').update({ override_amount: value }).eq('id', line.id);
+    if (error) {
+      toast.error(`Couldn't save the override: ${error.message}`);
+      load();
+    }
+  };
+
+  const saveMeasurement = async (line: EstimateLine, field: MeasurementField, raw: string) => {
+    const next = withEditedMeasurement(line, field, raw);
+    setLines((prev) => prev.map((l) => (l.id === line.id ? next : l)));
+    const { error } = await supabase.from('estimate_lines').update({
+      quantity: next.quantity,
+      unit_cost: next.unit_cost,
+      override_amount: next.override_amount,
+    }).eq('id', line.id);
+    if (error) {
+      toast.error(`Couldn't update the cost line: ${error.message}`);
+      load();
+    }
+  };
+
+  const addCostLine = async () => {
+    if (!est || addingLine) return;
+    const quantity = Number(newLine.quantity);
+    const unitCost = Number(newLine.unit_cost);
+    if (!newLine.name.trim() || !newLine.section_name.trim()) return toast.error('Section and cost-line name are required.');
+    if (!Number.isFinite(quantity) || quantity < 0 || !Number.isFinite(unitCost) || unitCost < 0) {
+      return toast.error('Enter a valid quantity and unit cost.');
+    }
+    setAddingLine(true);
+    const baseline = measuredAmount(quantity, unitCost);
+    const sortOrder = lines.reduce((max, line) => Math.max(max, Number(line.sort_order) || 0), 0) + 1;
+    const { data, error } = await supabase.from('estimate_lines').insert({
+      estimate_id: est.id,
+      group_key: newLine.group_key,
+      group_name: GROUP_LABELS[newLine.group_key],
+      section_name: newLine.section_name.trim(),
+      name: newLine.name.trim(),
+      baseline_amount: baseline,
+      quantity,
+      unit: newLine.unit.trim() || 'LS',
+      unit_cost: unitCost,
+      confidence: 'C',
+      status: 'Manual',
+      basis: newLine.basis.trim() || 'Manually added cost line.',
+      source: 'Manual entry',
+      sort_order: sortOrder,
+    }).select('*').single();
+    setAddingLine(false);
+    if (error) return toast.error(`Couldn't add the cost line: ${error.message}`);
+    setLines((prev) => [...prev, data as EstimateLine]);
+    setNewLine({ group_key: newLine.group_key, section_name: newLine.section_name, name: '', quantity: '1', unit: 'LS', unit_cost: '', basis: '' });
+    setAddLineOpen(false);
+    toast.success('Cost line added.');
+  };
+
+  const deleteCostLine = async (line: EstimateLine) => {
+    const { error } = await supabase.from('estimate_lines').delete().eq('id', line.id);
+    if (error) return toast.error(`Couldn't delete the cost line: ${error.message}`);
+    setLines((prev) => prev.filter((item) => item.id !== line.id));
+    setSubs((prev) => prev.filter((item) => item.line_id !== line.id));
+    toast.success('Cost line deleted.');
   };
 
   const resetOverrides = async () => {
     if (!est) return;
     setLines((prev) => prev.map((l) => ({ ...l, override_amount: null })));
-    await supabase.from('estimate_lines').update({ override_amount: null }).eq('estimate_id', est.id);
+    const { error } = await supabase.from('estimate_lines').update({ override_amount: null }).eq('estimate_id', est.id);
+    if (error) return toast.error(`Couldn't reset overrides: ${error.message}`);
     toast.success('Back to the independent baseline.');
   };
 
@@ -304,6 +428,20 @@ export default function EstimateDashboard() {
               <ExportMenu
                 triggerClassName="h-9"
                 options={[
+                  {
+                    label: 'Budget Estimate (PDF)',
+                    hint: 'Branded executive summary, scenarios and cost groups',
+                    format: 'pdf',
+                    disabled: !lines.length,
+                    onSelect: async () => {
+                      try {
+                        await exportEstimateExecutivePDF({ estimate: est, lines, totals });
+                        toast.success('Budget Estimate PDF downloaded.');
+                      } catch (error) {
+                        toast.error(error instanceof Error ? error.message : 'Couldn\'t create the PDF.');
+                      }
+                    },
+                  },
                   { label: 'Estimate lines (CSV)', hint: 'For Excel', format: 'csv', onSelect: () => download(estimateCsv(lines), `${est.name}.csv`, 'text/csv') },
                   {
                     label: 'Full estimate data (JSON)',
@@ -480,11 +618,63 @@ export default function EstimateDashboard() {
             </Card>
 
             <Card className="p-6">
-              <h3 className="font-semibold">Full cost breakdown</h3>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Phase 1 — independent baseline. These cost lines are the project should-cost before any submitted bid is
-                compared. Overriding a line never destroys the baseline behind it.
-              </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-semibold">Full cost breakdown</h3>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Phase 1 — independent baseline. These cost lines are the project should-cost before any submitted bid is
+                    compared. Quantity, unit-cost and override changes never destroy the original baseline.
+                  </p>
+                </div>
+                <Button variant="outline" size="sm" onClick={() => setAddLineOpen((open) => !open)}>
+                  <Plus className="mr-2 h-4 w-4" />
+                  Add cost line
+                </Button>
+              </div>
+
+              {addLineOpen && (
+                <div className="mt-4 rounded-lg border bg-muted/10 p-4">
+                  <div className="grid gap-3 md:grid-cols-6">
+                    <div className="md:col-span-2">
+                      <Label className="text-xs">Cost line</Label>
+                      <Input aria-label="New cost line name" value={newLine.name} onChange={(event) => setNewLine({ ...newLine, name: event.target.value })} placeholder="Scope-only line name" />
+                    </div>
+                    <div>
+                      <Label className="text-xs">Cost group</Label>
+                      <Select value={newLine.group_key} onValueChange={(value) => setNewLine({ ...newLine, group_key: value })}>
+                        <SelectTrigger aria-label="New cost line group"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          {GROUP_ORDER.map((key) => <SelectItem key={key} value={key}>{GROUP_LABELS[key]}</SelectItem>)}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="md:col-span-2">
+                      <Label className="text-xs">Section / trade</Label>
+                      <Input aria-label="New cost line section" value={newLine.section_name} onChange={(event) => setNewLine({ ...newLine, section_name: event.target.value })} />
+                    </div>
+                    <div>
+                      <Label className="text-xs">Quantity</Label>
+                      <Input aria-label="New cost line quantity" type="number" min="0" step="0.001" value={newLine.quantity} onChange={(event) => setNewLine({ ...newLine, quantity: event.target.value })} />
+                    </div>
+                    <div>
+                      <Label className="text-xs">Unit</Label>
+                      <Input aria-label="New cost line unit" value={newLine.unit} onChange={(event) => setNewLine({ ...newLine, unit: event.target.value })} />
+                    </div>
+                    <div>
+                      <Label className="text-xs">Unit cost</Label>
+                      <Input aria-label="New cost line unit cost" type="number" min="0" step="0.001" value={newLine.unit_cost} onChange={(event) => setNewLine({ ...newLine, unit_cost: event.target.value })} />
+                    </div>
+                    <div className="md:col-span-3">
+                      <Label className="text-xs">Basis / note</Label>
+                      <Input aria-label="New cost line basis" value={newLine.basis} onChange={(event) => setNewLine({ ...newLine, basis: event.target.value })} placeholder="Vendor quote, missing scope, or other basis" />
+                    </div>
+                  </div>
+                  <div className="mt-3 flex items-center justify-between gap-3">
+                    <p className="text-xs text-muted-foreground">New manual lines start with the entered amount as their own baseline.</p>
+                    <Button size="sm" disabled={addingLine} onClick={addCostLine}>{addingLine ? 'Adding…' : 'Add line'}</Button>
+                  </div>
+                </div>
+              )}
 
               <div className="mt-4 space-y-5">
                 {GROUP_ORDER.filter((g) => lines.some((l) => l.group_key === g)).map((groupKey) => (
@@ -492,9 +682,9 @@ export default function EstimateDashboard() {
                     <div className="flex items-center justify-between bg-muted/50 px-4 py-3">
                       <span className="font-bold">{GROUP_LABELS[groupKey]}</span>
                       <div className="text-right">
-                        <div className="font-bold tabular-nums">{currency(sumGroup(lines, groupKey))}</div>
+                        <div className="font-bold tabular-nums">{currency2(sumGroup(lines, groupKey))}</div>
                         <div className="text-[10px] text-muted-foreground">
-                          Baseline {currency(sumBaselineGroup(lines, groupKey))}
+                          Baseline {currency2(sumBaselineGroup(lines, groupKey))}
                         </div>
                       </div>
                     </div>
@@ -504,20 +694,21 @@ export default function EstimateDashboard() {
                         <div className="flex items-center justify-between bg-muted/20 px-4 py-2 text-sm font-semibold">
                           <span>{section.name}</span>
                           <span className="tabular-nums">
-                            {currency(section.items.reduce((s, l) => s + lineAmount(l), 0))}
+                            {currency2(section.items.reduce((s, l) => s + lineAmount(l), 0))}
                           </span>
                         </div>
                         <div className="overflow-x-auto">
-                          <table className="w-full min-w-[900px] text-sm table-fixed">
+                          <table className="w-full min-w-[1080px] text-sm table-fixed">
                             <colgroup>
                               <col />
-                              <col className="w-20" />
+                              <col className="w-24" />
                               <col className="w-16" />
-                              <col className="w-28" />
+                              <col className="w-32" />
                               <col className="w-28" />
                               <col className="w-40" />
                               <col className="w-16" />
-                              <col className="w-28" />
+                              <col className="w-24" />
+                              <col className="w-12" />
                             </colgroup>
                             <thead>
                               <tr className="text-left text-xs text-muted-foreground">
@@ -525,10 +716,11 @@ export default function EstimateDashboard() {
                                 <th className="p-3 text-right">Qty</th>
                                 <th className="p-3">Unit</th>
                                 <th className="p-3 text-right">Unit cost</th>
-                                <th className="p-3 text-right">Baseline</th>
+                                <th className="p-3 text-right">Original baseline</th>
                                 <th className="p-3 text-right">Current / override</th>
                                 <th className="p-3">Conf.</th>
                                 <th className="p-3">Status</th>
+                                <th className="p-3"><span className="sr-only">Actions</span></th>
                               </tr>
                             </thead>
                             <tbody>
@@ -539,22 +731,35 @@ export default function EstimateDashboard() {
                                     {l.basis && <div className="mt-1 text-xs text-muted-foreground">{l.basis}</div>}
                                     {l.source && <div className="text-[11px] text-muted-foreground">Source: {l.source}</div>}
                                   </td>
-                                  <td className="p-3 text-right tabular-nums">{l.quantity?.toLocaleString() ?? '—'}</td>
+                                  <td className="p-3 text-right">
+                                    <EstimateNumberInput
+                                      ariaLabel={`Quantity for ${l.name}`}
+                                      className="w-24 text-right"
+                                      value={l.quantity}
+                                      onCommit={(raw) => saveMeasurement(l, 'quantity', raw)}
+                                    />
+                                  </td>
                                   <td className="p-3">{l.unit ?? '—'}</td>
-                                  <td className="p-3 text-right tabular-nums">
-                                    {l.unit_cost != null ? currency(l.unit_cost) : '—'}
+                                  <td className="p-3 text-right">
+                                    <EstimateNumberInput
+                                      ariaLabel={`Unit cost for ${l.name}`}
+                                      className="w-32 text-right"
+                                      value={l.unit_cost}
+                                      onCommit={(raw) => saveMeasurement(l, 'unit_cost', raw)}
+                                    />
                                   </td>
                                   <td className="p-3 text-right tabular-nums text-muted-foreground">
-                                    {currency(l.baseline_amount)}
+                                    {currency2(l.baseline_amount)}
                                   </td>
                                   <td className="p-3 text-right">
-                                    <Input
+                                    <EstimateNumberInput
+                                      ariaLabel={`Current override for ${l.name}`}
                                       className="w-32 text-right"
-                                      type="number"
-                                      value={l.override_amount ?? ''}
-                                      placeholder={String(Math.round(l.baseline_amount))}
-                                      onChange={(e) => saveOverride(l, e.target.value)}
+                                      value={l.override_amount}
+                                      placeholder={l.baseline_amount.toFixed(2)}
+                                      onCommit={(raw) => saveOverride(l, raw)}
                                     />
+                                    <div className="mt-1 text-[10px] tabular-nums text-muted-foreground">Current {currency2(lineAmount(l))}</div>
                                   </td>
                                   <td className="p-3">
                                     <Badge variant={confBadge(l.confidence) as any} title={CONFIDENCE_NOTE[l.confidence]}>
@@ -562,6 +767,11 @@ export default function EstimateDashboard() {
                                     </Badge>
                                   </td>
                                   <td className="p-3 text-xs">{l.status}</td>
+                                  <td className="p-3 text-right">
+                                    <Button variant="ghost" size="icon" aria-label={`Delete ${l.name}`} onClick={() => deleteCostLine(l)}>
+                                      <Trash2 className="h-4 w-4" />
+                                    </Button>
+                                  </td>
                                 </tr>
                               ))}
                             </tbody>

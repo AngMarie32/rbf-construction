@@ -37,6 +37,25 @@ export const GROUP_LABELS: Record<string, string> = {
 export const lineAmount = (l: Pick<EstimateLine, 'baseline_amount' | 'override_amount'>) =>
   l.override_amount != null ? Number(l.override_amount) : Number(l.baseline_amount);
 
+/** Preserve full precision until the final display; blank measurement inputs contribute zero. */
+export const measuredAmount = (quantity: number | null, unitCost: number | null) =>
+  Number(quantity ?? 0) * Number(unitCost ?? 0);
+
+export type MeasurementField = 'quantity' | 'unit_cost';
+
+/**
+ * Quantity and unit-cost edits change the current position only. The original AI should-cost
+ * remains in baseline_amount so it can always be compared with, or restored to, the baseline.
+ */
+export function withEditedMeasurement(line: EstimateLine, field: MeasurementField, raw: string): EstimateLine {
+  const value = raw.trim() === '' ? null : Number(raw);
+  if (value !== null && (!Number.isFinite(value) || value < 0)) {
+    throw new Error('Enter a valid, non-negative number.');
+  }
+  const next = { ...line, [field]: value };
+  return { ...next, override_amount: measuredAmount(next.quantity, next.unit_cost) };
+}
+
 export const sumGroup = (lines: EstimateLine[], key: string) =>
   lines.filter((l) => l.group_key === key).reduce((s, l) => s + lineAmount(l), 0);
 
