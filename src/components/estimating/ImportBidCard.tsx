@@ -7,6 +7,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { readBidFiles } from '@/utils/readBidFiles';
 import { AlertTriangle, CheckCircle2, FileText, Info, Loader2, Plus, Sparkles, X } from 'lucide-react';
 import { GROUP_LABELS, GROUP_ORDER, currency2, rollup, type EstimateLine } from '@/utils/estimateMath';
 import {
@@ -17,13 +18,8 @@ import {
   combineSheets,
   guessGroup,
   importedBidTotal,
-  isImageFile,
-  isPdfFile,
-  linesFromAi,
-  parseBidFile,
   toEstimateLineRows,
   totalCheck,
-  workbookText,
 } from '@/utils/bidEstimateImport';
 
 interface Props {
@@ -51,47 +47,6 @@ function withAdjustment(lines: ImportedBidLine[], adjustment: number): ImportedB
     ...lines,
     { group_key: lines.length ? 'other' : 'building', section_name: 'Uploaded bid', name, quantity: 1, unit: 'LS', unit_cost: adjustment, amount: adjustment },
   ];
-}
-
-/** Sends the bid to the estimator function, which reads it with AI (scans, photos and odd layouts). */
-async function readBidWithAi(file: File): Promise<ParsedBid> {
-  const { data: session } = await supabase.auth.getSession();
-  const body: Record<string, unknown> = { mode: 'read_bid', name: file.name };
-  if (isPdfFile(file) || isImageFile(file)) {
-    const userId = session?.session?.user?.id ?? 'anon';
-    const ext = file.name.split('.').pop() || 'pdf';
-    const path = `estimates/${userId}/bids/${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`;
-    const { error } = await supabase.storage.from('plan_documents').upload(path, file, { contentType: file.type || undefined });
-    if (error) throw error;
-    const { data: pub } = supabase.storage.from('plan_documents').getPublicUrl(path);
-    body.file = { url: pub.publicUrl, name: file.name, fileType: file.type || (isPdfFile(file) ? 'application/pdf' : '') };
-  } else {
-    body.text = await workbookText(file);
-  }
-  const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/generate-estimate`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string,
-      Authorization: `Bearer ${session?.session?.access_token ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-    },
-    body: JSON.stringify(body),
-  });
-  const out = await res.json().catch(() => null);
-  if (!res.ok || !out) {
-    // An older estimator function answers "At least one plan file is required": it needs redeploying.
-    const msg = String(out?.error || '');
-    if (/plan file is required/i.test(msg)) throw new Error('The AI bid reader is not set up yet. Redeploy the generate-estimate function, then try again.');
-    throw new Error(msg || `The AI reader failed (${res.status}).`);
-  }
-  const lines = linesFromAi(out.lines);
-  if (!lines.length) throw new Error('The AI could not find priced lines in this bid.');
-  return {
-    sheets: [{ name: file.name, lines, statedTotal: typeof out.stated_total === 'number' ? out.stated_total : null }],
-    best: 0,
-    notes: Array.isArray(out.notes) ? out.notes : [],
-    method: 'ai',
-  };
 }
 
 /** Upload an existing bid (Excel, CSV, PDF or a photo), review the lines and save it as an estimate. */
@@ -148,64 +103,25 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     });
   };
 
-  /** Reads one file in the browser, falling back to AI for scans, photos and odd layouts. */
-  const readOne = async (f: File, forceAi: boolean): Promise<ParsedBid> => {
-    if (forceAi || isImageFile(f)) {
-      setReading('ai');
-      return readBidWithAi(f);
-    }
-    try {
-      setReading('file');
-      return await parseBidFile(f);
-    } catch (e) {
-      toast.message(`${f.name}: ${(e as Error).message || 'could not be read directly.'} Reading it with AI instead…`);
-      setReading('ai');
-      return readBidWithAi(f);
-    }
-  };
-
   /** Reads every file and puts their lines together. Each file (and each sheet of a workbook) can be picked or combined. */
   const readAll = async (fs: File[], forceAi = false) => {
     if (!fs.length) return;
-    const results: { file: File; bid: ParsedBid }[] = [];
-    const failed: string[] = [];
-    for (let i = 0; i < fs.length; i++) {
-      setProgress(fs.length > 1 ? `file ${i + 1} of ${fs.length}: ${fs[i].name}` : fs[i].name);
-      try {
-        results.push({ file: fs[i], bid: await readOne(fs[i], forceAi) });
-      } catch (e) {
-        failed.push(`${fs[i].name}: ${(e as Error).message || 'could not be read'}`);
-      }
-    }
+    const { parsed: merged, files: read, failed } = await readBidFiles(fs, {
+      forceAi,
+      onStage: (kind, label) => {
+        setReading(kind);
+        setProgress(label);
+      },
+      onNotice: (msg) => toast.message(msg),
+    });
     setReading('');
     setProgress('');
     if (failed.length) toast.error(`Not read: ${failed.join('; ')}`);
-    if (!results.length) return;
-    const multi = results.length > 1;
-    const sheets = results.flatMap(({ file, bid }) =>
-      bid.sheets.map((sh) => ({
-        ...sh,
-        name: !multi ? sh.name : bid.sheets.length > 1 ? `${file.name} · ${sh.name}` : file.name,
-      }))
-    );
-    // Each file's own whole bid (duplicates removed), then the files added together.
-    const perFile = results.map(({ file, bid }) => {
-      const sh = bid.whole ?? (bid.best >= 0 ? bid.sheets[bid.best] : combineSheets(bid.sheets));
-      return { ...sh, name: file.name, notes: (sh.notes ?? []).map((n) => (multi ? `${file.name}: ${n}` : n)) };
-    });
-    const whole: BidSheet | undefined = multi
-      ? { ...combineSheets(perFile), name: 'Whole bid', notes: perFile.flatMap((f) => f.notes ?? []) }
-      : results[0].bid.whole;
-    const merged: ParsedBid = {
-      sheets,
-      whole,
-      best: multi ? WHOLE_BID : results[0].bid.best,
-      notes: results.flatMap(({ file, bid }) => bid.notes.map((n) => (multi ? `${file.name}: ${n}` : n))),
-      method: results.some((r) => r.bid.method === 'ai') ? 'ai' : 'file',
-    };
-    load(results.map((r) => r.file), merged);
+    if (!merged) return;
+    load(read, merged);
+    const { whole, sheets } = merged;
     const count = merged.best === WHOLE_BID && whole ? whole.lines.length : merged.best >= 0 ? sheets[merged.best].lines.length : combineSheets(sheets).lines.length;
-    toast.success(`${count} lines read from ${results.length} file${multi ? 's' : ''}. Check them before saving.`);
+    toast.success(`${count} lines read from ${read.length} file${read.length > 1 ? 's' : ''}. Check them before saving.`);
   };
 
   const update = (i: number, patch: Partial<ImportedBidLine>) =>

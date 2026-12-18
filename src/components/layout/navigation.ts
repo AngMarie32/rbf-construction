@@ -3,7 +3,7 @@ import {
   TrendingUp, Building2, Receipt, Home, Calculator, ClipboardList, LayoutTemplate,
   FileSignature, FileText, FileCheck2, BadgeCheck, CalendarRange, ListChecks, Users,
   Truck, Cpu, CreditCard, Flame, GitPullRequestArrow, Upload, DollarSign, HardHat,
-  Landmark, FileSpreadsheet, FileInput, Settings, CalendarClock, type LucideIcon,
+  Landmark, FileSpreadsheet, FileInput, Settings, CalendarClock, TableProperties, type LucideIcon,
 } from 'lucide-react';
 
 export interface NavItem { name: string; href: string; icon: LucideIcon }
@@ -50,6 +50,7 @@ export const navGroups: NavGroup[] = [
     items: [
       { name: 'Documents', href: '/documents', icon: FileText },
       { name: 'Payment Applications', href: '/payment-applications', icon: FileCheck2 },
+      { name: 'Schedule of Values', href: '/schedule-of-values', icon: TableProperties },
       { name: 'Permits & Bonds', href: '/permits', icon: BadgeCheck },
       { name: 'Project Schedule', href: '/project-schedule', icon: CalendarRange },
       { name: 'Punch List', href: '/punch-list', icon: ListChecks },

@@ -11,8 +11,13 @@ export interface ImportedBidLine {
   unit_cost: number | null;
   /** The line total exactly as the uploaded bid states it. */
   amount: number;
+  /** Billed or completed to date, when the sheet is a schedule of values that tracks progress. */
+  billed?: number;
+  /** The sheet's own item number, when it has one. */
+  item_number?: string;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
 const NUM_RE = /^\(?-?\$?-?(\d{1,3}(,\d{3})+|\d+)?(\.\d+)?\)?$/;
 const MONEY_RE = /\$|\d,\d{3}|\.\d{2}\)?$/;
 const UNITS = new Set([
@@ -103,6 +108,20 @@ function parseWithHeader(rows: unknown[][]): ParsedRows | null {
     }
   }
   if (hi < 0) return null;
+  // Schedule-of-values columns: the scheduled value is the line amount; billed / % complete is progress.
+  const headers = (rows[hi] || []).map((c) => String(c ?? '').trim());
+  const find = (re: RegExp, not: number[] = []) => headers.findIndex((h, i) => !!h && re.test(h) && !not.includes(i));
+  const scheduled = find(/scheduled\s*value|contract\s*(sum|value|amount)|^value$|original\s*contract/i);
+  if (scheduled >= 0) map.total = scheduled;
+  const taken = [map.description, map.total].filter((v) => v !== undefined) as number[];
+  let billedCol = find(/total\s*completed|completed\s*(and\s*stored\s*)?to\s*date|billed/i, taken);
+  if (billedCol < 0) billedCol = find(/work\s*completed|previous(ly)?\s*(billed|completed|applications?)?$/i, taken);
+  const pctCol = find(/^%|%\s*comp|percent|amount\s*complete|pct/i, [...taken, billedCol]);
+  let itemCol = -1;
+  if (map.description !== undefined) {
+    const c = find(/^(item|no\.?|#|item\s*(no\.?|#|number))$/i, taken);
+    if (c >= 0 && c !== map.description) itemCol = c;
+  }
   const out: ImportedBidLine[] = [];
   // A heading just above the column headers (for example "Sanitary Main") is the first section.
   let section = '';
@@ -133,7 +152,23 @@ function parseWithHeader(rows: unknown[][]): ParsedRows | null {
     const category = map.category !== undefined ? String(r[map.category] ?? '').trim() : '';
     const unit = map.unit !== undefined ? String(r[map.unit] ?? '').trim() : '';
     const line = makeLine(category || section, name, quantity, unit || null, unitCost, total);
-    if (line) out.push(line);
+    if (line) {
+      if (billedCol >= 0) {
+        const b = toNum(r[billedCol]);
+        if (b) line.billed = round2(b);
+      } else if (pctCol >= 0) {
+        let p = toNum(String(r[pctCol] ?? '').replace('%', ''));
+        if (p) {
+          if (Math.abs(p) > 1.0001) p /= 100;
+          line.billed = round2(p * line.amount);
+        }
+      }
+      if (itemCol >= 0) {
+        const it = String(r[itemCol] ?? '').trim();
+        if (it) line.item_number = it;
+      }
+      out.push(line);
+    }
   }
   return { lines: out, statedTotal };
 }
@@ -335,7 +370,6 @@ async function pdfRows(data: ArrayBuffer): Promise<unknown[][]> {
   return rows;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
 const lineKey = (l: ImportedBidLine) => `${l.name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}|${Math.round(l.amount)}`;
 const words = (t: string) =>
   t
@@ -401,7 +435,7 @@ export function wholeBid(sheets: BidSheet[]): BidSheet {
   if (summary < 0) {
     const parts = [...kept].map((i) => sheets[i]);
     const combined = parts.length === 1 ? { ...parts[0], lines: parts[0].lines.map((l) => ({ ...l })) } : combineSheets(parts);
-    return { name: 'Whole bid', lines: alignGroups(combined.lines), statedTotal: combined.statedTotal, notes };
+    return { name: 'Whole bid', lines: carryBilled(alignGroups(combined.lines), sheets, notes), statedTotal: combined.statedTotal, notes };
   }
 
   // 3. Walk the summary rows: detail sheets for the rows that have one, summary-only items for the rest.
@@ -454,7 +488,30 @@ export function wholeBid(sheets: BidSheet[]): BidSheet {
     notes.push(`Sheet "${sheets[j].name}" is not on "${sum_.name}"; its lines are included, so check the total.`);
   });
   notes.unshift(`Used "${sum_.name}" as the bid summary.`);
-  return { name: 'Whole bid', lines: [...alignGroups(lines), ...extras], statedTotal: sum_.statedTotal, notes };
+  return { name: 'Whole bid', lines: carryBilled([...alignGroups(lines), ...extras], sheets, notes), statedTotal: sum_.statedTotal, notes };
+}
+
+/** Progress billed on a skipped schedule-of-values sheet is copied onto the matching lines. */
+function carryBilled(lines: ImportedBidLine[], sheets: BidSheet[], notes: string[]): ImportedBidLine[] {
+  if (lines.some((l) => l.billed)) return lines;
+  const pool = new Map<string, number[]>();
+  sheets.forEach((sh) =>
+    sh.lines.forEach((l) => {
+      if (!l.billed) return;
+      const k = lineKey(l);
+      pool.set(k, [...(pool.get(k) ?? []), l.billed]);
+    })
+  );
+  if (!pool.size) return lines;
+  let moved = 0;
+  const out = lines.map((l) => {
+    const left = pool.get(lineKey(l));
+    if (!left?.length) return l;
+    moved += 1;
+    return { ...l, billed: left.shift() };
+  });
+  if (moved) notes.push(`Billed to date was taken from the schedule of values for ${moved} line${moved === 1 ? '' : 's'}.`);
+  return out;
 }
 
 /** On a bid that is mostly site work, lines that could go either way are put under site (and site general conditions). */
@@ -498,4 +555,27 @@ export async function parseBidFile(file: File): Promise<ParsedBid> {
   if (!sheets.length) throw new Error('No priced lines were found in this file.');
   if (sheets.length === 1) return { sheets, best: 0, notes: [], method: 'file' };
   return { sheets, best: WHOLE_BID, whole: wholeBid(sheets), notes: [], method: 'file' };
+}
+
+/** Schedule of Values rows for a project from uploaded lines. Billed to date becomes "previous applications". */
+export function toSovRows(
+  projectId: string,
+  lines: ImportedBidLine[],
+  { startNumber = 1, retainage = 10, includeBilled = true, keepItemNumbers = false }: { startNumber?: number; retainage?: number; includeBilled?: boolean; keepItemNumbers?: boolean } = {}
+) {
+  let next = startNumber;
+  return lines.map((l) => ({
+    project_id: projectId,
+    item_number: keepItemNumbers && l.item_number ? l.item_number : String(next++).padStart(3, '0'),
+    category: l.section_name || 'General',
+    subcategory: null,
+    description: l.name,
+    scheduled_value: round2(l.amount),
+    previous_applications: includeBilled ? round2(l.billed || 0) : 0,
+    this_period: 0,
+    materials_stored: 0,
+    percent_complete: includeBilled && l.amount ? Math.min(100, round2(((l.billed || 0) / l.amount) * 100)) : 0,
+    change_orders: 0,
+    retainage_percentage: retainage,
+  }));
 }
