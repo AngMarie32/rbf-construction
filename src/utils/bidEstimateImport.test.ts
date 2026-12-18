@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { alignGroups, wholeBid, combineSheets, guessGroup, importedBidTotal, linesFromAi, parseBidRows, parseBidSheet, toEstimateLineRows, totalCheck } from './bidEstimateImport';
+import { alignGroups, wholeBid, toSovRows, combineSheets, guessGroup, importedBidTotal, linesFromAi, parseBidRows, parseBidSheet, toEstimateLineRows, totalCheck } from './bidEstimateImport';
 
 describe('uploading an existing bid into the Bid Estimator', () => {
   test('spreadsheet with a header keeps sections, skips totals and matches the bid total', () => {
@@ -159,5 +159,36 @@ describe('workbooks with a summary, detail sheets and a schedule of values', () 
       { group_key: 'building_gc', section_name: 'General Requirements', name: 'Mobilization', quantity: 1, unit: 'LS', unit_cost: 50, amount: 50 },
     ]);
     expect(lines.map((l) => l.group_key)).toEqual(['site', 'site', 'site_gc']);
+  });
+});
+
+describe('schedule of values uploads', () => {
+  test('AIA G703 style: scheduled value is the amount and total completed is billed', () => {
+    const { lines } = parseBidSheet([
+      ['Item No.', 'Description of Work', 'Scheduled Value', 'From Previous Application', 'This Period', 'Materials Presently Stored', 'Total Completed and Stored to Date', '%', 'Balance to Finish'],
+      ['1', 'Mobilization', 10000, 5000, 0, 0, 5000, 0.5, 5000],
+      ['2', 'Storm sewer', 35700, 0, 0, 0, 0, 0, 35700],
+      ['', 'Grand Total', 45700, 5000, 0, 0, 5000, '', 40700],
+    ]);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({ name: 'Mobilization', amount: 10000, billed: 5000, item_number: '1' });
+    expect(lines[1].billed).toBeUndefined();
+  });
+
+  test('percent complete fills billed when there is no billed column', () => {
+    const { lines } = parseBidSheet([
+      ['Description', 'Total', '% Complete'],
+      ['Silt fence', 5500, '50%'],
+      ['Silt sack', 1800, 0.25],
+    ]);
+    expect(lines.map((l) => l.billed)).toEqual([2750, 450]);
+  });
+
+  test('SOV rows: numbered from the start number, billed becomes previous applications', () => {
+    const lines = parseBidRows([['Description', 'Total', 'Billed Amount'], ['Mobilization', 10000, 5000], ['GPS', 5000, '']]);
+    const rows = toSovRows('p1', lines, { startNumber: 4, retainage: 5 });
+    expect(rows[0]).toMatchObject({ item_number: '004', description: 'Mobilization', scheduled_value: 10000, previous_applications: 5000, percent_complete: 50, retainage_percentage: 5 });
+    expect(rows[1]).toMatchObject({ item_number: '005', previous_applications: 0 });
+    expect(toSovRows('p1', lines, { includeBilled: false })[0].previous_applications).toBe(0);
   });
 });

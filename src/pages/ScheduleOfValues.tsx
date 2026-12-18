@@ -6,11 +6,12 @@ import { Layout } from '@/components/layout/Layout';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Pencil, Trash2, Plus, ListChecks, Building2, Target, ClipboardList, Percent, Wallet, Landmark, Coins, FileCheck2, Import } from 'lucide-react';
+import { Pencil, Trash2, Plus, ListChecks, Building2, Target, ClipboardList, Percent, Wallet, Landmark, Coins, FileCheck2, Import, Upload } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { CreateSOVDialog } from '@/components/schedule/CreateSOVDialog';
 import { EditSOVItemDialog } from '@/components/schedule/EditSOVItemDialog';
+import { ImportSovDialog } from '@/components/schedule/ImportSovDialog';
 import { PageHero, heroButton } from '@/components/ui/page-hero';
 import { AccentStat } from '@/components/ui/accent-stat';
 import { DataTable, type DataTableColumn } from '@/components/ui/data-table';
@@ -61,6 +62,7 @@ export default function ScheduleOfValues() {
   const [itemsLoading, setItemsLoading] = useState(false);
   const [bidLines, setBidLines] = useState(0);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [selectedSOVItem, setSelectedSOVItem] = useState<SovRow | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<SovRow | null>(null);
@@ -277,6 +279,9 @@ export default function ScheduleOfValues() {
           actions={
             selectedProject ? (
               <>
+                <button type="button" className={heroButton} onClick={() => setUploadOpen(true)}>
+                  <Upload className="h-4 w-4" /> Upload SOV
+                </button>
                 <button type="button" className={heroButton} onClick={() => setCreateDialogOpen(true)}>
                   <Plus className="h-4 w-4" /> Add line
                 </button>
@@ -428,11 +433,11 @@ export default function ScheduleOfValues() {
                   title="No lines yet"
                   description={
                     bidLines
-                      ? `This project has a bid with ${bidLines} line${bidLines === 1 ? '' : 's'}. Pull them in to start, or add lines by hand. Approved proposals tied to this project also add their lines here.`
-                      : 'Add the billable lines for this contract, or build a bid in the Bid Planner and pull it in.'
+                      ? `Upload your schedule of values (Excel, CSV or PDF), or pull in this project's bid (${bidLines} line${bidLines === 1 ? '' : 's'}). Approved proposals tied to this project also add their lines here.`
+                      : 'Upload your schedule of values (Excel, CSV or PDF), add lines by hand, or build a bid in the Bid Planner and pull it in.'
                   }
-                  action={bidLines ? { label: 'Pull lines from bid', onClick: startImport, icon: Import } : { label: 'Add line', onClick: () => setCreateDialogOpen(true), icon: Plus }}
-                  secondaryAction={bidLines ? { label: 'Add line by hand', onClick: () => setCreateDialogOpen(true) } : { label: 'Open Bid Planner', to: `/bid-planner?project=${selectedProject}` }}
+                  action={{ label: 'Upload a schedule of values', onClick: () => setUploadOpen(true), icon: Upload }}
+                  secondaryAction={bidLines ? { label: 'Pull lines from bid', onClick: startImport } : { label: 'Add line by hand', onClick: () => setCreateDialogOpen(true) }}
                 />
               }
             />
@@ -442,6 +447,19 @@ export default function ScheduleOfValues() {
 
       <CreateSOVDialog open={createDialogOpen} onOpenChange={setCreateDialogOpen} projectId={selectedProject} onSave={fetchSOVItems} />
       <EditSOVItemDialog open={editDialogOpen} onOpenChange={setEditDialogOpen} sovItem={selectedSOVItem} onSave={fetchSOVItems} />
+      {selectedProject && (
+        <ImportSovDialog
+          open={uploadOpen}
+          onOpenChange={setUploadOpen}
+          projectId={selectedProject}
+          projectName={project?.name}
+          contractValue={project?.contract_value}
+          onDone={() => {
+            fetchSOVItems();
+            supabase.from('projects').select('*').eq('id', selectedProject).single().then(({ data }) => setProject(data));
+          }}
+        />
+      )}
 
       <AlertDialog open={!!confirmDelete} onOpenChange={(o) => !o && setConfirmDelete(null)}>
         <AlertDialogContent>
