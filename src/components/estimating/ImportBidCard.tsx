@@ -13,6 +13,7 @@ import {
   BidSheet,
   ImportedBidLine,
   ParsedBid,
+  WHOLE_BID,
   combineSheets,
   guessGroup,
   importedBidTotal,
@@ -117,10 +118,12 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
 
   const fileName = files.map((f) => f.name).join(', ');
   const [progress, setProgress] = useState('');
+  const [howRead, setHowRead] = useState<string[]>([]);
 
   const pickSheet = (p: ParsedBid, idx: number) => {
-    const sheet: BidSheet = idx === ALL ? combineSheets(p.sheets) : p.sheets[idx];
+    const sheet: BidSheet = idx === WHOLE_BID && p.whole ? p.whole : idx === ALL || idx === WHOLE_BID ? combineSheets(p.sheets) : p.sheets[idx];
     setSheetIdx(idx);
+    setHowRead(sheet.notes ?? []);
     setLines(sheet.lines.map((l) => ({ ...l })));
     setStatedTotal(sheet.statedTotal);
     setBidTotalText(sheet.statedTotal != null ? String(Math.round(sheet.statedTotal * 100) / 100) : '');
@@ -185,15 +188,23 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
         name: !multi ? sh.name : bid.sheets.length > 1 ? `${file.name} · ${sh.name}` : file.name,
       }))
     );
+    // Each file's own whole bid (duplicates removed), then the files added together.
+    const perFile = results.map(({ file, bid }) => {
+      const sh = bid.whole ?? (bid.best >= 0 ? bid.sheets[bid.best] : combineSheets(bid.sheets));
+      return { ...sh, name: file.name, notes: (sh.notes ?? []).map((n) => (multi ? `${file.name}: ${n}` : n)) };
+    });
+    const whole: BidSheet | undefined = multi
+      ? { ...combineSheets(perFile), name: 'Whole bid', notes: perFile.flatMap((f) => f.notes ?? []) }
+      : results[0].bid.whole;
     const merged: ParsedBid = {
       sheets,
-      // One file: its best sheet. Several files: all of them combined.
-      best: multi ? ALL : results[0].bid.best,
+      whole,
+      best: multi ? WHOLE_BID : results[0].bid.best,
       notes: results.flatMap(({ file, bid }) => bid.notes.map((n) => (multi ? `${file.name}: ${n}` : n))),
       method: results.some((r) => r.bid.method === 'ai') ? 'ai' : 'file',
     };
     load(results.map((r) => r.file), merged);
-    const count = merged.best === ALL ? combineSheets(sheets).lines.length : sheets[merged.best].lines.length;
+    const count = merged.best === WHOLE_BID && whole ? whole.lines.length : merged.best >= 0 ? sheets[merged.best].lines.length : combineSheets(sheets).lines.length;
     toast.success(`${count} lines read from ${results.length} file${multi ? 's' : ''}. Check them before saving.`);
   };
 
@@ -232,6 +243,7 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
   const reset = () => {
     setFiles([]);
     setQueue([]);
+    setHowRead([]);
     setParsed(null);
     setSheetIdx(0);
     setLines([]);
@@ -271,7 +283,10 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     setSaving(true);
     try {
       const { data: userData } = await supabase.auth.getUser();
-      const sheetNote = parsed && parsed.sheets.length > 1 ? `, ${sheetIdx === ALL ? 'all sheets' : `sheet "${parsed.sheets[sheetIdx].name}"`}` : '';
+      const sheetNote =
+        parsed && parsed.sheets.length > 1
+          ? `, ${sheetIdx === WHOLE_BID ? 'whole bid' : sheetIdx === ALL ? 'all sheets added together' : `sheet "${parsed.sheets[sheetIdx].name}"`}`
+          : '';
       const readNote = parsed?.method === 'ai' ? ', read with AI' : '';
       const { data: est, error } = await supabase
         .from('estimates')
@@ -286,6 +301,7 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
           notes:
             [
               exact && hasBidTotal ? `Uploaded bid total: ${currency2(bidTotal)}.` : '',
+              howRead.length ? `How the bid was read:\n- ${howRead.join('\n- ')}` : '',
               parsed?.notes.length ? `Noted while reading the bid:\n- ${parsed.notes.join('\n- ')}` : '',
             ]
               .filter(Boolean)
@@ -448,15 +464,18 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                   value={sheetIdx}
                   onChange={(e) => pickSheet(parsed, Number(e.target.value))}
                 >
+                  {parsed.whole && <option value={WHOLE_BID}>Whole bid, nothing counted twice (recommended)</option>}
                   {parsed.sheets.map((s, i) => (
                     <option key={i} value={i}>
                       {s.name} ({s.lines.length} lines, {currency2(importedBidTotal(s.lines))})
                     </option>
                   ))}
-                  <option value={ALL}>{files.length > 1 ? 'All files combined' : 'All sheets combined'}</option>
+                  <option value={ALL}>Every sheet added together, as is</option>
                 </select>
                 <span className="text-xs text-muted-foreground">
-                  {files.length > 1 ? `Lines from ${files.length} files are combined. Pick one file or sheet to use only that part.` : `This workbook has priced lines on ${parsed.sheets.length} sheets. Pick the one that holds the bid, or combine them if each sheet is a separate part.`}
+                  {sheetIdx === WHOLE_BID
+                    ? 'Sheets that repeat other sheets are skipped, and items only on the summary (allowances, bond) are added. Pick one sheet to use only that part.'
+                    : 'Using only part of the bid, or every sheet as is (sheets that repeat each other are counted twice).'}
                 </span>
               </div>
             )}
@@ -514,6 +533,16 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
               <div className="flex items-start gap-2 rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
                 <Info className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>No total row was found on the bid, so compare the line total ({currency2(lineTotal)}) with your bid before saving.</span>
+              </div>
+            )}
+            {howRead.length > 0 && (
+              <div className="rounded-lg border bg-muted/30 p-3 text-sm">
+                <p className="font-medium">How the bid was read</p>
+                <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">
+                  {howRead.map((n, i) => (
+                    <li key={i}>{n}</li>
+                  ))}
+                </ul>
               </div>
             )}
             {!!parsed?.notes.length && (

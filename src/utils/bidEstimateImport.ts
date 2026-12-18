@@ -47,7 +47,10 @@ const HEADER_WORD = /^(description|desc|item|items|scope|qty|quantity|unit|units
 /** Which part of the estimate a line belongs to, from its section and scope name. */
 export function guessGroup(section: string, name: string): string {
   const text = `${section} ${name}`.toLowerCase();
-  const siteish = /\bsite|civil|earthwork|excavat|grading|paving|asphalt|utilit|storm|sewer|water main|landscap|curb|erosion|parking lot/.test(text);
+  const siteish =
+    /\bsite|civil|earthwork|excavat|grading|paving|asphalt|utilit|storm|sewer|sanitary|water main|landscap|curb|erosion|sesc|silt|parking lot|land balanc|pump station|manhole|catch basin|detention|topsoil|top soil|sidewalk|driveway|gravel|laydown|lay-down|lay down/.test(
+      text
+    );
   if (/overhead|profit|\bfee\b|contingen|\bbond|insurance|permit|\btax\b|escalation/.test(text)) return 'other';
   if (/general (conditions|requirements)|supervis|superintend|mobiliz|temporary|dumpster|project manage|field office/.test(text))
     return siteish ? 'site_gc' : 'building_gc';
@@ -101,7 +104,16 @@ function parseWithHeader(rows: unknown[][]): ParsedRows | null {
   }
   if (hi < 0) return null;
   const out: ImportedBidLine[] = [];
+  // A heading just above the column headers (for example "Sanitary Main") is the first section.
   let section = '';
+  for (let i = hi - 1; i >= Math.max(0, hi - 3); i--) {
+    const cells = (rows[i] || []).map((c) => String(c ?? '').trim()).filter(Boolean);
+    if (cells.length === 1 && /[a-z]{3}/i.test(cells[0]) && cells[0].length <= 60 && !isTotalRow(cells[0])) {
+      section = cells[0];
+      break;
+    }
+    if (cells.length) break;
+  }
   let statedTotal: number | null = null;
   for (const r of rows.slice(hi + 1)) {
     const name = String(r?.[map.description] ?? '').trim();
@@ -223,13 +235,20 @@ export interface BidSheet {
   name: string;
   lines: ImportedBidLine[];
   statedTotal: number | null;
+  /** What was done to build this view of the bid (sheets skipped, summary items added). */
+  notes?: string[];
 }
+
+/** Picker value for the whole bid, read with duplicate sheets removed and summary-only items added. */
+export const WHOLE_BID = -2;
 
 /** Everything read from an uploaded bid file. */
 export interface ParsedBid {
   sheets: BidSheet[];
-  /** Index of the sheet picked by default: the one with the most priced lines. */
+  /** Default pick: WHOLE_BID, or a sheet index. */
   best: number;
+  /** The whole bid with duplicate sheets removed and summary-only items (allowances, bond) added. */
+  whole?: BidSheet;
   /** Notes the reader wants the estimator to see (alternates, exclusions, unclear lines). */
   notes: string[];
   /** How the bid was read. */
@@ -316,6 +335,137 @@ async function pdfRows(data: ArrayBuffer): Promise<unknown[][]> {
   return rows;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const lineKey = (l: ImportedBidLine) => `${l.name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}|${Math.round(l.amount)}`;
+const words = (t: string) =>
+  t
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !/^(total|and|the|sheet|work|group|cost|costs)$/.test(w));
+/** "San" ↔ "Sanitary", "Land Bal" ↔ "Land Balancing", "Gen Reqs" ↔ "General Requirements". */
+const namesMatch = (a: string, b: string) => {
+  const wa = words(a);
+  const wb = words(b);
+  return wa.length > 0 && wb.length > 0 && wa.some((x) => wb.some((y) => x.startsWith(y) || y.startsWith(x)));
+};
+const SUMMARY_ONLY = /allowance|alternate|contingen|\bbond|insurance|\bfee\b|overhead|profit|permit|\btax\b|escalation/i;
+
+/**
+ * Builds the whole bid from a workbook without double counting:
+ * - a sheet that repeats the lines of two or more other sheets (a schedule of values) is skipped;
+ * - a summary sheet whose rows match the detail sheets' totals is used for the bid total, and its rows that
+ *   are not on any detail sheet (allowances, alternates, bond) are added as lines;
+ * - a summary row that names a detail sheet but carries a different amount gets an adjustment line.
+ */
+export function wholeBid(sheets: BidSheet[]): BidSheet {
+  const notes: string[] = [];
+  const sum = (sh: BidSheet) => importedBidTotal(sh.lines);
+
+  // 1. Skip aggregate sheets whose lines all appear on two or more other sheets.
+  const kept = new Set(sheets.map((_, i) => i));
+  [...sheets.keys()]
+    .sort((a, b) => sheets[b].lines.length - sheets[a].lines.length)
+    .forEach((i) => {
+      const others = [...kept].filter((j) => j !== i);
+      if (sheets[i].lines.length < 2 || others.length < 2) return;
+      const seen = new Map<string, number>();
+      others.forEach((j) => sheets[j].lines.forEach((l) => seen.set(lineKey(l), j)));
+      const sources = new Set<number>();
+      let covered = 0;
+      sheets[i].lines.forEach((l) => {
+        const j = seen.get(lineKey(l));
+        if (j !== undefined) {
+          covered += 1;
+          sources.add(j);
+        }
+      });
+      if (covered / sheets[i].lines.length >= 0.9 && sources.size >= 2) {
+        kept.delete(i);
+        notes.push(`Skipped sheet "${sheets[i].name}": it repeats the lines on the other sheets.`);
+      }
+    });
+
+  // 2. Find a summary sheet: two or more of its rows equal other sheets' totals.
+  let summary = -1;
+  let bestMatches = 1;
+  [...kept].forEach((i) => {
+    const totals = [...kept].filter((j) => j !== i).map((j) => sum(sheets[j]));
+    const matches = sheets[i].lines.filter((l) => totals.some((t) => Math.abs(t - l.amount) < 1)).length;
+    if (matches > bestMatches || (matches === bestMatches && summary >= 0 && sheets[i].lines.length < sheets[summary].lines.length)) {
+      bestMatches = matches;
+      summary = i;
+    }
+  });
+
+  if (summary < 0) {
+    const parts = [...kept].map((i) => sheets[i]);
+    const combined = parts.length === 1 ? { ...parts[0], lines: parts[0].lines.map((l) => ({ ...l })) } : combineSheets(parts);
+    return { name: 'Whole bid', lines: alignGroups(combined.lines), statedTotal: combined.statedTotal, notes };
+  }
+
+  // 3. Walk the summary rows: detail sheets for the rows that have one, summary-only items for the rest.
+  const sum_ = sheets[summary];
+  kept.delete(summary);
+  const unused = new Set(kept);
+  const lines: ImportedBidLine[] = [];
+  const extras: ImportedBidLine[] = [];
+  const use = (j: number) => {
+    unused.delete(j);
+    sheets[j].lines.forEach((l) =>
+      lines.push(l.section_name === 'General' ? { ...l, section_name: sheets[j].name, group_key: guessGroup(sheets[j].name, l.name) } : { ...l })
+    );
+  };
+  for (const row of sum_.lines) {
+    if (!row.amount) continue;
+    const byAmount = [...unused].find((j) => Math.abs(sum(sheets[j]) - row.amount) < 1);
+    if (byAmount !== undefined) {
+      use(byAmount);
+      continue;
+    }
+    const byName = [...unused].find((j) => namesMatch(row.name, sheets[j].name));
+    if (byName !== undefined) {
+      const diff = round2(row.amount - sum(sheets[byName]));
+      use(byName);
+      extras.push({
+        group_key: 'other',
+        section_name: 'Bid summary',
+        name: `${row.name}: adjusted to the bid summary`,
+        quantity: 1,
+        unit: 'LS',
+        unit_cost: diff,
+        amount: diff,
+      });
+      notes.push(
+        `"${row.name}" is ${row.amount.toLocaleString('en-US', { style: 'currency', currency: 'USD' })} on "${sum_.name}" but sheet "${sheets[byName].name}" adds up to ${sum(sheets[byName]).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}, so an adjustment line of ${diff.toLocaleString('en-US', { style: 'currency', currency: 'USD' })} keeps the bid total.`
+      );
+      continue;
+    }
+    extras.push({
+      ...row,
+      section_name: 'Bid summary',
+      group_key: SUMMARY_ONLY.test(row.name) ? 'other' : row.group_key,
+    });
+    notes.push(`Added "${row.name}" (${row.amount.toLocaleString('en-US', { style: 'currency', currency: 'USD' })}) from "${sum_.name}"; it is not itemized on another sheet.`);
+  }
+  unused.forEach((j) => {
+    if (!sum(sheets[j])) return;
+    use(j);
+    notes.push(`Sheet "${sheets[j].name}" is not on "${sum_.name}"; its lines are included, so check the total.`);
+  });
+  notes.unshift(`Used "${sum_.name}" as the bid summary.`);
+  return { name: 'Whole bid', lines: [...alignGroups(lines), ...extras], statedTotal: sum_.statedTotal, notes };
+}
+
+/** On a bid that is mostly site work, lines that could go either way are put under site (and site general conditions). */
+export function alignGroups(lines: ImportedBidLine[]): ImportedBidLine[] {
+  const amt = (k: string) => lines.filter((l) => l.group_key === k).reduce((s, l) => s + Math.abs(l.amount), 0);
+  const site = amt('site') + amt('site_gc');
+  const building = amt('building') + amt('building_gc');
+  if (site + building === 0 || site / (site + building) < 0.7) return lines;
+  return lines.map((l) => (l.group_key === 'building' ? { ...l, group_key: 'site' } : l.group_key === 'building_gc' ? { ...l, group_key: 'site_gc' } : l));
+}
+
 /** True for bid files the browser can only read with AI help (photos and scans). */
 export const isImageFile = (file: File) => /^image\//.test(file.type) || /\.(png|jpe?g|webp|heic)$/i.test(file.name);
 export const isPdfFile = (file: File) => /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
@@ -346,6 +496,6 @@ export async function parseBidFile(file: File): Promise<ParsedBid> {
     if (sheet.lines.length) sheets.push({ name, ...sheet });
   }
   if (!sheets.length) throw new Error('No priced lines were found in this file.');
-  const best = sheets.reduce((b, sh, i) => (sh.lines.length > sheets[b].lines.length ? i : b), 0);
-  return { sheets, best, notes: [], method: 'file' };
+  if (sheets.length === 1) return { sheets, best: 0, notes: [], method: 'file' };
+  return { sheets, best: WHOLE_BID, whole: wholeBid(sheets), notes: [], method: 'file' };
 }
