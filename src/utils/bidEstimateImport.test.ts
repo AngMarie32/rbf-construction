@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { guessGroup, importedBidTotal, parseBidRows, toEstimateLineRows } from './bidEstimateImport';
+import { combineSheets, guessGroup, importedBidTotal, linesFromAi, parseBidRows, parseBidSheet, toEstimateLineRows, totalCheck } from './bidEstimateImport';
 
 describe('uploading an existing bid into the Bid Estimator', () => {
   test('spreadsheet with a header keeps sections, skips totals and matches the bid total', () => {
@@ -53,5 +53,52 @@ describe('uploading an existing bid into the Bid Estimator', () => {
     const [line] = parseBidRows([['Description', 'Total'], ['Roofing', 51234.567]]);
     const [row] = toEstimateLineRows('est-1', [line], 'bid.xlsx');
     expect(row).toMatchObject({ estimate_id: 'est-1', baseline_amount: 51234.567, group_name: 'BUILDING DIRECT COST', source: 'Uploaded bid: bid.xlsx', sort_order: 0 });
+  });
+});
+
+describe('checking an uploaded bid against its own total', () => {
+  test('the grand total is read, subtotals are not', () => {
+    const sheet = parseBidSheet([
+      ['Description', 'Total'],
+      ['Earthwork', 40000],
+      ['Storm sewer', 25000],
+      ['Subtotal', 65000],
+      ['General conditions', 5000],
+      ['Grand Total', 70000],
+    ]);
+    expect(sheet.lines.map((l) => l.name)).toEqual(['Earthwork', 'Storm sewer', 'General conditions']);
+    expect(sheet.statedTotal).toBe(70000);
+    expect(totalCheck(importedBidTotal(sheet.lines), sheet.statedTotal).state).toBe('match');
+  });
+
+  test('PDF text: total bid row is the stated total and a missing line shows as a difference', () => {
+    const sheet = parseBidRows([['Concrete $10,000.00'], ['Masonry $5,000.00'], ['Total Bid $20,000.00']]);
+    const parsed = parseBidSheet([['Concrete $10,000.00'], ['Masonry $5,000.00'], ['Total Bid $20,000.00']]);
+    expect(sheet.length).toBe(2);
+    expect(parsed.statedTotal).toBe(20000);
+    expect(totalCheck(importedBidTotal(parsed.lines), parsed.statedTotal)).toEqual({ state: 'mismatch', difference: -5000 });
+    expect(totalCheck(100, null).state).toBe('unknown');
+  });
+
+  test('sheets combine, and each sheet name becomes the section for unlabelled lines', () => {
+    const site = { name: 'Site', lines: parseBidRows([['Description', 'Total'], ['Asphalt', 100]]), statedTotal: 100 };
+    const bldg = { name: 'Building', lines: parseBidRows([['Description', 'Total'], ['Roofing', 200]]), statedTotal: 200 };
+    const all = combineSheets([site, bldg]);
+    expect(all.lines.map((l) => `${l.section_name}:${l.name}`)).toEqual(['Site:Asphalt', 'Building:Roofing']);
+    expect(all.statedTotal).toBe(300);
+    expect(combineSheets([site, { ...bldg, statedTotal: null }]).statedTotal).toBeNull();
+  });
+
+  test('AI lines are cleaned: totals dropped, text numbers read, lump sums filled in', () => {
+    const lines = linesFromAi([
+      { section: 'Sitework', name: 'Storm sewer', quantity: 420, unit: 'LF', unit_cost: 85, amount: 35700 },
+      { section: '', name: 'Mobilization', amount: '$12,500.00' },
+      { section: '', name: 'Subtotal', amount: 48200 },
+      { section: '', name: 'Unreadable', amount: null },
+    ]);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({ group_key: 'site', quantity: 420, unit: 'LF', unit_cost: 85, amount: 35700 });
+    expect(lines[1]).toMatchObject({ section_name: 'General', quantity: 1, unit: 'LS', unit_cost: 12500, amount: 12500 });
+    expect(linesFromAi('nope')).toEqual([]);
   });
 });

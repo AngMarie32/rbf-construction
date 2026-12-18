@@ -258,6 +258,99 @@ function normalizeRest(parsed: any, lines: any[], projectName: string, location:
   };
 }
 
+const READ_BID_PROMPT = `You transcribe an EXISTING construction bid or estimate (a contractor's own bid, a proposal, or a bid form)
+into structured line items. You are a careful data-entry clerk, not an estimator: copy what the document says, never price,
+adjust, round or invent anything.
+
+Return ONLY JSON in this shape:
+{"lines":[{"section":"","name":"","quantity":null,"unit":null,"unit_cost":null,"amount":0}],"stated_total":null,"notes":[]}
+
+RULES
+- One entry per priced line of the BASE BID. "amount" is the line's extended total exactly as printed (a plain number, no $ or commas).
+- "section" is the heading or division the line sits under (for example "Sitework" or "09 - Finishes"); "" when there is none.
+- Copy quantity, unit and unit_cost only when the document shows them; otherwise null.
+- Skip subtotal and total rows, but put the document's final base-bid total in "stated_total" (null when none is printed).
+- Include general conditions, overhead, profit, fee, bond, insurance and tax lines when they are priced lines of the base bid.
+- Do NOT include alternates, options, allowances listed as excluded, unit-price schedules or anything marked "not included",
+  "excluded", "by others" or "alternate". Mention each one you skipped in "notes" (short, with its amount when shown).
+- If a number is unreadable, leave that line out and say so in "notes". Never guess a number.
+- When the document holds several sheets, read every sheet but do not count a summary sheet AND its detail sheets twice:
+  prefer the detail lines and say in "notes" which summary you skipped.`;
+
+async function readBid(payload: any, apiKey: string, json: (b: unknown, s?: number) => Response): Promise<Response> {
+  const content: any[] = [{ type: "text", text: `Transcribe this bid${payload?.name ? ` (${String(payload.name)})` : ""}.` }];
+  try {
+    if (typeof payload?.text === "string" && payload.text.trim()) {
+      content.push({ type: "text", text: payload.text.slice(0, 400000) });
+    } else if (payload?.file?.url) {
+      const f = payload.file;
+      await appendFile(content, String(f.url), String(f.fileType || ""), String(f.name || "bid"), { bytes: 0 });
+    } else {
+      return json({ error: "Send the bid file or its text." }, 400);
+    }
+  } catch (e) {
+    return json({ error: (e as Error).message || "The bid file could not be opened." }, 400);
+  }
+
+  const aiRes = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Lovable-API-Key": apiKey },
+    body: JSON.stringify({
+      model: "google/gemini-2.5-pro",
+      messages: [
+        { role: "system", content: READ_BID_PROMPT },
+        { role: "user", content },
+      ],
+      response_format: { type: "json_object" },
+      max_completion_tokens: 32000,
+    }),
+  });
+  if (!aiRes.ok) {
+    const details = await aiRes.text().catch(() => "");
+    console.error("AI gateway error (read bid)", aiRes.status, details);
+    const message =
+      aiRes.status === 402
+        ? "AI credits are exhausted. Add credits in Settings → Plans & credits."
+        : aiRes.status === 429
+          ? "The AI service is rate limited right now. Try again in a moment."
+          : `AI gateway error ${aiRes.status}`;
+    return json({ error: message }, 502);
+  }
+  const body = await aiRes.json().catch(() => null);
+  const raw = String(body?.choices?.[0]?.message?.content ?? "");
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const m = raw.match(/\{[\s\S]*\}/);
+    if (m) {
+      try {
+        parsed = JSON.parse(m[0]);
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.lines)) return json({ error: "The AI could not read priced lines from this bid." }, 422);
+  const num = (v: any) => {
+    if (v == null || v === "") return null;
+    const n = typeof v === "number" ? v : parseFloat(String(v).replace(/[$,\s]/g, ""));
+    return Number.isFinite(n) ? n : null;
+  };
+  return json({
+    lines: parsed.lines.map((l: any) => ({
+      section: String(l?.section ?? ""),
+      name: String(l?.name ?? ""),
+      quantity: num(l?.quantity),
+      unit: l?.unit ? String(l.unit) : null,
+      unit_cost: num(l?.unit_cost),
+      amount: num(l?.amount),
+    })),
+    stated_total: num(parsed.stated_total),
+    notes: Array.isArray(parsed.notes) ? parsed.notes.map((n: any) => String(n)).slice(0, 30) : [],
+  });
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -273,6 +366,9 @@ serve(async (req) => {
 
   const apiKey = Deno.env.get("LOVABLE_API_KEY");
   if (!apiKey) return json({ error: "Missing LOVABLE_API_KEY" }, 500);
+
+  // Upload-an-existing-bid: transcribe the bid's lines instead of estimating from plans.
+  if (payload?.mode === "read_bid") return await readBid(payload, apiKey, json);
 
   const { files = [], projectName = "", location = "", areaSf = 0, notes = "", scope = null } = payload;
   const excludeTrades: { label: string; keywords: string[] }[] = Array.isArray(scope?.excludeTrades)
