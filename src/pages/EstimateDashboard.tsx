@@ -221,7 +221,8 @@ export default function EstimateDashboard() {
 
   const totals = useMemo(() => rollup(lines, settings, est?.area_sf ?? 0), [lines, settings, est]);
 
-  const missingGc = useMemo(() => missingGcLines(lines), [lines]);
+  // An uploaded bid is kept at its own total, so no general-conditions allowance is suggested for it.
+  const missingGc = useMemo(() => (lines.some((l) => l.status === 'Imported') ? [] : missingGcLines(lines)), [lines]);
   const addMissingGc = async () => {
     if (!est || !missingGc.length) return;
     const start = lines.reduce((m, l) => Math.max(m, Number(l.sort_order) || 0), 0) + 1;

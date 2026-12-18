@@ -40,6 +40,17 @@ const GROUP_SHORT: Record<string, string> = {
   other: 'Other project costs',
 };
 const ALL = -1;
+const ADJUSTMENT_NAME = 'Adjustment to match the uploaded bid total';
+
+/** The lines plus one adjustment line, so the estimate equals the bid total. */
+function withAdjustment(lines: ImportedBidLine[], adjustment: number): ImportedBidLine[] {
+  if (!adjustment) return lines;
+  const name = lines.length ? ADJUSTMENT_NAME : 'Uploaded bid (lump sum)';
+  return [
+    ...lines,
+    { group_key: lines.length ? 'other' : 'building', section_name: 'Uploaded bid', name, quantity: 1, unit: 'LS', unit_cost: adjustment, amount: adjustment },
+  ];
+}
 
 /** Sends the bid to the estimator function, which reads it with AI (scans, photos and odd layouts). */
 async function readBidWithAi(file: File): Promise<ParsedBid> {
@@ -94,6 +105,10 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
   const [location, setLocation] = useState('');
   const [areaSf, setAreaSf] = useState('');
   const [addMarkup, setAddMarkup] = useState(false);
+  // Exact mode: the estimate starts at the bid's own total, whatever the reader found.
+  const [exact, setExact] = useState(true);
+  const [bidTotalText, setBidTotalText] = useState('');
+  const [totalOnly, setTotalOnly] = useState(false);
   const [reading, setReading] = useState<'' | 'file' | 'ai'>('');
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -105,10 +120,12 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     setSheetIdx(idx);
     setLines(sheet.lines.map((l) => ({ ...l })));
     setStatedTotal(sheet.statedTotal);
+    setBidTotalText(sheet.statedTotal != null ? String(Math.round(sheet.statedTotal * 100) / 100) : '');
   };
 
   const load = (f: File, p: ParsedBid) => {
     setFile(f);
+    setTotalOnly(false);
     setParsed(p);
     pickSheet(p, p.best);
     if (!name || name === fileName.replace(/\.[^.]+$/, '')) setName(f.name.replace(/\.[^.]+$/, ''));
@@ -159,15 +176,20 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
 
   const lineTotal = importedBidTotal(lines);
   const check = totalCheck(lineTotal, statedTotal);
-  const settings = addMarkup ? STANDARD : NONE;
+  const bidTotal = parseFloat(bidTotalText.replace(/[$,\s]/g, ''));
+  const hasBidTotal = Number.isFinite(bidTotal) && bidTotal > 0;
+  // In exact mode the difference between the lines and the bid total is carried as one visible adjustment line.
+  const adjustment = exact && hasBidTotal ? Math.round((bidTotal - lineTotal) * 100) / 100 : 0;
+  const finalLines = useMemo(() => withAdjustment(lines, adjustment), [lines, adjustment]);
+  const settings = addMarkup && !exact ? STANDARD : NONE;
   const bid = useMemo(
     () =>
       rollup(
-        lines.map((l) => ({ group_key: l.group_key, baseline_amount: l.amount, override_amount: null })) as unknown as EstimateLine[],
+        finalLines.map((l) => ({ group_key: l.group_key, baseline_amount: l.amount, override_amount: null })) as unknown as EstimateLine[],
         settings,
         Number(areaSf) || 0
       ).recommendedBid,
-    [lines, settings, areaSf]
+    [finalLines, settings, areaSf]
   );
 
   const reset = () => {
@@ -180,10 +202,23 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     setLocation('');
     setAreaSf('');
     setAddMarkup(false);
+    setExact(true);
+    setBidTotalText('');
+    setTotalOnly(false);
+  };
+
+  /** Start from the bid total alone: one lump-sum line, broken down later on the estimate. */
+  const startTotalOnly = () => {
+    setTotalOnly(true);
+    setParsed(null);
+    setLines([]);
+    setStatedTotal(null);
+    setExact(true);
   };
 
   const save = async () => {
-    const kept = lines.filter((l) => l.name.trim() && l.amount);
+    if (exact && !hasBidTotal) return toast.error('Enter the bid total to match, or turn off "Match the bid total exactly".');
+    const kept = finalLines.filter((l) => l.name.trim() && l.amount);
     if (!kept.length) return toast.error('There are no priced lines to save.');
     setSaving(true);
     try {
@@ -197,15 +232,25 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
           name: name.trim() || fileName.replace(/\.[^.]+$/, '') || 'Uploaded bid',
           location: location.trim() || null,
           area_sf: Number(areaSf) || 0,
-          scope_summary: `Uploaded from an existing bid (${fileName}${sheetNote}${readNote}).`,
-          notes: parsed?.notes.length ? `Noted while reading the bid:\n- ${parsed.notes.join('\n- ')}` : null,
+          scope_summary: totalOnly
+            ? `Started from an existing bid total of ${currency2(bidTotal)}.`
+            : `Uploaded from an existing bid (${fileName}${sheetNote}${readNote}).`,
+          notes:
+            [
+              exact && hasBidTotal ? `Uploaded bid total: ${currency2(bidTotal)}.` : '',
+              parsed?.notes.length ? `Noted while reading the bid:\n- ${parsed.notes.join('\n- ')}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n') || null,
           created_by: userData?.user?.id ?? null,
           ...settings,
         } as any)
         .select('id')
         .single();
       if (error) throw error;
-      const { error: lineErr } = await supabase.from('estimate_lines').insert(toEstimateLineRows(est.id, kept, fileName) as any);
+      const { error: lineErr } = await supabase
+        .from('estimate_lines')
+        .insert(toEstimateLineRows(est.id, kept, fileName || 'bid total') as any);
       if (lineErr) {
         await supabase.from('estimates').delete().eq('id', est.id);
         throw lineErr;
@@ -244,7 +289,8 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
           }}
         />
 
-        {!lines.length && !parsed ? (
+        {!lines.length && !parsed && !totalOnly ? (
+          <>
           <button
             type="button"
             disabled={busy}
@@ -277,11 +323,18 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             </span>
             <span className="mt-1 text-xs text-muted-foreground">Excel (.xlsx, .xls), CSV or PDF. Scanned PDFs and photos are read with AI.</span>
           </button>
+          <p className="text-center text-sm text-muted-foreground">
+            Only have the bid amount?{' '}
+            <button type="button" className="font-medium text-orange-600 underline-offset-2 hover:underline" onClick={startTotalOnly} disabled={busy}>
+              Start from the bid total only
+            </button>
+          </p>
+          </>
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span className="text-muted-foreground">
-                {fileName}: {lines.length} line{lines.length === 1 ? '' : 's'}
+                {totalOnly && !fileName ? 'Starting from the bid total' : `${fileName}: ${lines.length} line${lines.length === 1 ? '' : 's'}`}
                 {parsed?.method === 'ai' && (
                   <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-xs font-medium text-violet-700 dark:text-violet-300">
                     <Sparkles className="h-3 w-3" /> Read with AI
@@ -322,6 +375,39 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                 </span>
               </div>
             )}
+
+            <div className="space-y-3 rounded-lg border border-orange-500/30 bg-orange-500/5 p-3 sm:p-4">
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="w-full sm:w-56">
+                  <Label htmlFor="bid-import-total">Bid total</Label>
+                  <Input
+                    id="bid-import-total"
+                    inputMode="decimal"
+                    value={bidTotalText}
+                    onChange={(e) => setBidTotalText(e.target.value)}
+                    placeholder="Total from the bid"
+                    className="text-right font-semibold"
+                  />
+                </div>
+                {!totalOnly && (
+                  <label className="flex items-start gap-2 pb-2 text-sm">
+                    <Checkbox className="mt-0.5" checked={exact} onCheckedChange={(v) => setExact(!!v)} />
+                    <span>Match the bid total exactly</span>
+                  </label>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {totalOnly
+                  ? 'The estimate starts as one lump-sum line for this amount. Break it into lines on the estimate whenever you are ready.'
+                  : exact
+                    ? hasBidTotal
+                      ? adjustment
+                        ? `The estimate will total exactly ${currency2(bidTotal)}. The lines read from the file add up to ${currency2(lineTotal)}, so the ${currency2(Math.abs(adjustment))} difference is carried as one "${ADJUSTMENT_NAME}" line you can split up later. No markup is added.`
+                        : `The lines add up to exactly ${currency2(bidTotal)}. No markup is added.`
+                      : 'Type the total from the bid. The estimate will start at exactly that amount.'
+                    : 'The estimate uses the lines exactly as read, so its total may differ from the bid.'}
+              </p>
+            </div>
 
             {check.state === 'match' && (
               <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-sm">
@@ -372,6 +458,8 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
               </div>
             </div>
 
+            {!totalOnly && (
+            <>
             <div className="max-h-[32rem] overflow-auto rounded-lg border">
               <table className="w-full min-w-[1000px] table-fixed text-sm">
                 <colgroup>
@@ -489,7 +577,10 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             <Button variant="outline" size="sm" onClick={addLine} disabled={busy}>
               <Plus className="mr-1 h-4 w-4" /> Add a line
             </Button>
+            </>
+            )}
 
+            {!exact && (
             <label className="flex items-start gap-2 text-sm">
               <Checkbox className="mt-0.5" checked={addMarkup} onCheckedChange={(v) => setAddMarkup(!!v)} />
               <span>
@@ -499,14 +590,16 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                 </span>
               </span>
             </label>
+            )}
 
             <div className="flex flex-wrap items-center gap-3">
-              <Button onClick={save} disabled={busy || !lines.length} className="bg-orange-500 text-white hover:bg-orange-600">
+              <Button onClick={save} disabled={busy || (!lines.length && !(totalOnly && hasBidTotal))} className="bg-orange-500 text-white hover:bg-orange-600">
                 {saving ? 'Saving…' : 'Save as estimate'}
               </Button>
               <Button variant="ghost" onClick={reset} disabled={saving}>Cancel</Button>
               <div className="ml-auto text-sm">
-                Lines {currency2(lineTotal)} · Estimate total <span className="font-semibold">{currency2(bid)}</span>
+                {!totalOnly && <>Lines {currency2(lineTotal)}{adjustment ? ` · Adjustment ${currency2(adjustment)}` : ''} · </>}
+                Estimate total <span className="font-semibold">{currency2(bid)}</span>
               </div>
             </div>
           </>
