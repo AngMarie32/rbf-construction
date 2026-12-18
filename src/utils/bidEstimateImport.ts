@@ -35,6 +35,13 @@ const isTotalRow = (text: string) =>
     text.trim()
   );
 
+/** A grand-total row (not a subtotal), whose amount is the bid's own stated total. */
+const isGrandTotalRow = (text: string) => {
+  const t = text.trim();
+  if (/sub[-\s]?total/i.test(t)) return false;
+  return /^(grand\s+)?totals?\b|\btotal\s+(bid|price|cost|amount|proposal|base\s+bid|estimate|contract)\b|^(base\s+)?bid\s+(total|amount|price)/i.test(t);
+};
+
 const HEADER_WORD = /^(description|desc|item|items|scope|qty|quantity|unit|units|uom|rate|price|cost|total|amount|extended|division|category|no\.?|#)$/i;
 
 /** Which part of the estimate a line belongs to, from its section and scope name. */
@@ -74,7 +81,7 @@ const makeLine = (
 };
 
 /** Spreadsheet with a recognizable header row (Description, Qty, Unit, Unit cost, Total…). */
-function parseWithHeader(rows: unknown[][]): ImportedBidLine[] | null {
+function parseWithHeader(rows: unknown[][]): ParsedRows | null {
   let hi = -1;
   let map: Record<string, number> = {};
   for (let i = 0; i < Math.min(rows.length, 25); i++) {
@@ -95,8 +102,13 @@ function parseWithHeader(rows: unknown[][]): ImportedBidLine[] | null {
   if (hi < 0) return null;
   const out: ImportedBidLine[] = [];
   let section = '';
+  let statedTotal: number | null = null;
   for (const r of rows.slice(hi + 1)) {
     const name = String(r?.[map.description] ?? '').trim();
+    if (name && isGrandTotalRow(name)) {
+      const t = (map.total !== undefined ? toNum(r[map.total]) : null) ?? lastNumber(r);
+      if (t) statedTotal = t;
+    }
     if (!name || isTotalRow(name)) continue;
     const quantity = map.quantity !== undefined ? toNum(r[map.quantity]) : null;
     const unitCost = map.unit_cost !== undefined ? toNum(r[map.unit_cost]) : null;
@@ -111,7 +123,16 @@ function parseWithHeader(rows: unknown[][]): ImportedBidLine[] | null {
     const line = makeLine(category || section, name, quantity, unit || null, unitCost, total);
     if (line) out.push(line);
   }
-  return out;
+  return { lines: out, statedTotal };
+}
+
+/** The last number in a row, for total rows whose amount sits in another column. */
+function lastNumber(r: unknown[]): number | null {
+  for (let i = (r?.length ?? 0) - 1; i >= 0; i--) {
+    const n = toNum(r[i]);
+    if (n) return n;
+  }
+  return null;
 }
 
 interface Token {
@@ -120,9 +141,10 @@ interface Token {
 }
 
 /** PDF text rows and spreadsheets without a header: scope name first, numbers at the end of the row. */
-function parseLoose(rows: unknown[][]): ImportedBidLine[] {
+function parseLoose(rows: unknown[][]): ParsedRows {
   const out: ImportedBidLine[] = [];
   let section = '';
+  let statedTotal: number | null = null;
   for (const r of rows) {
     const tokens: Token[] = [];
     for (const c of r || []) {
@@ -157,8 +179,9 @@ function parseLoose(rows: unknown[][]): ImportedBidLine[] {
         section = full.replace(/:$/, '');
       continue;
     }
-    if (!/[a-z]{2}/i.test(name) || isTotalRow(name)) continue;
     const last = nums[nums.length - 1];
+    if (isGrandTotalRow(name) && last.n) statedTotal = last.n;
+    if (!/[a-z]{2}/i.test(name) || isTotalRow(name)) continue;
     if (!last.money || !last.n) continue;
     let quantity: number | null = null;
     let unitCost: number | null = null;
@@ -174,14 +197,74 @@ function parseLoose(rows: unknown[][]): ImportedBidLine[] {
     const line = makeLine(section, name, quantity, quantity != null ? unit : null, unitCost, last.n);
     if (line) out.push(line);
   }
-  return out;
+  return { lines: out, statedTotal };
+}
+
+interface ParsedRows {
+  lines: ImportedBidLine[];
+  /** The bid's own grand total, when it states one. */
+  statedTotal: number | null;
+}
+
+/** Reads bid lines and the stated total from rows of cells — a spreadsheet sheet, or one text row per PDF line. */
+export function parseBidSheet(rows: unknown[][]): ParsedRows {
+  const withHeader = parseWithHeader(rows);
+  if (withHeader && withHeader.lines.length) return withHeader;
+  return parseLoose(rows);
 }
 
 /** Reads bid lines from rows of cells — a spreadsheet sheet, or one text row per PDF line. */
 export function parseBidRows(rows: unknown[][]): ImportedBidLine[] {
-  const withHeader = parseWithHeader(rows);
-  if (withHeader && withHeader.length) return withHeader;
-  return parseLoose(rows);
+  return parseBidSheet(rows).lines;
+}
+
+/** One sheet (or the whole PDF) read from an uploaded bid. */
+export interface BidSheet {
+  name: string;
+  lines: ImportedBidLine[];
+  statedTotal: number | null;
+}
+
+/** Everything read from an uploaded bid file. */
+export interface ParsedBid {
+  sheets: BidSheet[];
+  /** Index of the sheet picked by default: the one with the most priced lines. */
+  best: number;
+  /** Notes the reader wants the estimator to see (alternates, exclusions, unclear lines). */
+  notes: string[];
+  /** How the bid was read. */
+  method: 'file' | 'ai';
+}
+
+/** Lines from every sheet, combined, for workbooks that split the bid across sheets. */
+export function combineSheets(sheets: BidSheet[]): BidSheet {
+  const stated = sheets.map((s) => s.statedTotal);
+  return {
+    name: 'All sheets',
+    lines: sheets.flatMap((s) => s.lines.map((l) => ({ ...l, section_name: l.section_name === 'General' ? s.name : l.section_name }))),
+    statedTotal: stated.every((t) => t != null) ? stated.reduce((a, b) => a + (b as number), 0) : null,
+  };
+}
+
+/** How the line total compares with the total printed on the bid. */
+export function totalCheck(lineTotal: number, statedTotal: number | null) {
+  if (statedTotal == null) return { state: 'unknown' as const, difference: 0 };
+  const difference = lineTotal - statedTotal;
+  return { state: Math.abs(difference) < 1 ? ('match' as const) : ('mismatch' as const), difference };
+}
+
+/** Turns lines returned by the AI bid reader into checked import lines. */
+export function linesFromAi(raw: unknown): ImportedBidLine[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ImportedBidLine[] = [];
+  for (const r of raw as Record<string, unknown>[]) {
+    const name = String(r?.name ?? '').trim();
+    if (!name || isTotalRow(name)) continue;
+    const n = (v: unknown) => (v == null || v === '' ? null : toNum(v));
+    const line = makeLine(String(r?.section ?? ''), name, n(r?.quantity), r?.unit ? String(r.unit).trim() : null, n(r?.unit_cost), n(r?.amount));
+    if (line) out.push(line);
+  }
+  return out;
 }
 
 /** Full-precision sum of the uploaded line totals. */
@@ -233,24 +316,36 @@ async function pdfRows(data: ArrayBuffer): Promise<unknown[][]> {
   return rows;
 }
 
-/** Reads an existing bid from an Excel, CSV or PDF file. */
-export async function parseBidFile(file: File): Promise<ImportedBidLine[]> {
+/** True for bid files the browser can only read with AI help (photos and scans). */
+export const isImageFile = (file: File) => /^image\//.test(file.type) || /\.(png|jpe?g|webp|heic)$/i.test(file.name);
+export const isPdfFile = (file: File) => /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+
+/** The workbook as plain text, one block per sheet, for the AI reader. */
+export async function workbookText(file: File): Promise<string> {
+  const XLSX = await import('xlsx');
+  const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+  return wb.SheetNames.map((n) => `=== Sheet: ${n} ===\n${XLSX.utils.sheet_to_csv(wb.Sheets[n], { blankrows: false })}`).join('\n\n');
+}
+
+/** Reads an existing bid from an Excel, CSV or PDF file, in the browser. */
+export async function parseBidFile(file: File): Promise<ParsedBid> {
   const data = await file.arrayBuffer();
-  if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+  if (isPdfFile(file)) {
     const rows = await pdfRows(data);
-    if (!rows.length) throw new Error('This PDF has no readable text (it looks like a scan). Upload the Excel version, or a PDF saved from the original file.');
-    const lines = parseBidRows(rows);
-    if (!lines.length) throw new Error('No priced lines were found in this PDF.');
-    return lines;
+    if (!rows.length) throw new Error('This PDF has no readable text (it looks like a scan).');
+    const sheet = parseBidSheet(rows);
+    if (!sheet.lines.length) throw new Error('No priced lines were found in this PDF.');
+    return { sheets: [{ name: file.name, ...sheet }], best: 0, notes: [], method: 'file' };
   }
   const XLSX = await import('xlsx');
   const wb = XLSX.read(data, { type: 'array' });
-  let best: ImportedBidLine[] = [];
+  const sheets: BidSheet[] = [];
   for (const name of wb.SheetNames) {
     const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1, defval: '' });
-    const lines = parseBidRows(rows);
-    if (lines.length > best.length) best = lines;
+    const sheet = parseBidSheet(rows);
+    if (sheet.lines.length) sheets.push({ name, ...sheet });
   }
-  if (!best.length) throw new Error('No priced lines were found in this file.');
-  return best;
+  if (!sheets.length) throw new Error('No priced lines were found in this file.');
+  const best = sheets.reduce((b, sh, i) => (sh.lines.length > sheets[b].lines.length ? i : b), 0);
+  return { sheets, best, notes: [], method: 'file' };
 }

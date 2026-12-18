@@ -58,7 +58,6 @@ export function ImportTakeoffDialog({ open, onOpenChange, projectId, onDone }: P
           unit: l.unit,
           unit_cost: l.unit_cost,
           markup_pct: m,
-          total: l.quantity * l.unit_cost * (1 + m / 100),
         })),
       );
       if (error) throw error;

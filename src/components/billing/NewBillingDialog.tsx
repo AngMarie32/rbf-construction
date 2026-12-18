@@ -109,7 +109,6 @@ export function NewBillingDialog({ open, onOpenChange, onBillingCreated }: NewBi
         invoice_number: formData.invoiceNumber || null,
         billed_amount: billedAmount,
         paid_amount: paidAmount,
-        remaining_amount: billedAmount - paidAmount,
         status: formData.status,
         invoice_date: formData.invoiceDate ? format(formData.invoiceDate, 'yyyy-MM-dd') : null,
         due_date: formData.dueDate ? format(formData.dueDate, 'yyyy-MM-dd') : null,

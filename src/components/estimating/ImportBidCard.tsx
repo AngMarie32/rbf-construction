@@ -7,8 +7,23 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { AlertTriangle, CheckCircle2, Info, Loader2, Plus, Sparkles } from 'lucide-react';
 import { GROUP_LABELS, GROUP_ORDER, currency2, rollup, type EstimateLine } from '@/utils/estimateMath';
-import { ImportedBidLine, importedBidTotal, parseBidFile, toEstimateLineRows } from '@/utils/bidEstimateImport';
+import {
+  BidSheet,
+  ImportedBidLine,
+  ParsedBid,
+  combineSheets,
+  guessGroup,
+  importedBidTotal,
+  isImageFile,
+  isPdfFile,
+  linesFromAi,
+  parseBidFile,
+  toEstimateLineRows,
+  totalCheck,
+  workbookText,
+} from '@/utils/bidEstimateImport';
 
 interface Props {
   companyId: string | null;
@@ -24,32 +39,107 @@ const GROUP_SHORT: Record<string, string> = {
   site_gc: 'Site general conditions',
   other: 'Other project costs',
 };
+const ALL = -1;
 
-/** Upload an existing bid (Excel, CSV or PDF), review the lines and save it as an estimate. */
+/** Sends the bid to the estimator function, which reads it with AI (scans, photos and odd layouts). */
+async function readBidWithAi(file: File): Promise<ParsedBid> {
+  const { data: session } = await supabase.auth.getSession();
+  const body: Record<string, unknown> = { mode: 'read_bid', name: file.name };
+  if (isPdfFile(file) || isImageFile(file)) {
+    const userId = session?.session?.user?.id ?? 'anon';
+    const ext = file.name.split('.').pop() || 'pdf';
+    const path = `estimates/${userId}/bids/${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`;
+    const { error } = await supabase.storage.from('plan_documents').upload(path, file, { contentType: file.type || undefined });
+    if (error) throw error;
+    const { data: pub } = supabase.storage.from('plan_documents').getPublicUrl(path);
+    body.file = { url: pub.publicUrl, name: file.name, fileType: file.type || (isPdfFile(file) ? 'application/pdf' : '') };
+  } else {
+    body.text = await workbookText(file);
+  }
+  const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/generate-estimate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string,
+      Authorization: `Bearer ${session?.session?.access_token ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const out = await res.json().catch(() => null);
+  if (!res.ok || !out) {
+    // An older estimator function answers "At least one plan file is required": it needs redeploying.
+    const msg = String(out?.error || '');
+    if (/plan file is required/i.test(msg)) throw new Error('The AI bid reader is not set up yet. Redeploy the generate-estimate function, then try again.');
+    throw new Error(msg || `The AI reader failed (${res.status}).`);
+  }
+  const lines = linesFromAi(out.lines);
+  if (!lines.length) throw new Error('The AI could not find priced lines in this bid.');
+  return {
+    sheets: [{ name: file.name, lines, statedTotal: typeof out.stated_total === 'number' ? out.stated_total : null }],
+    best: 0,
+    notes: Array.isArray(out.notes) ? out.notes : [],
+    method: 'ai',
+  };
+}
+
+/** Upload an existing bid (Excel, CSV, PDF or a photo), review the lines and save it as an estimate. */
 export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onSaved }, ref) => {
   const fileRef = useRef<HTMLInputElement>(null);
-  const [fileName, setFileName] = useState('');
+  const [file, setFile] = useState<File | null>(null);
+  const [parsed, setParsed] = useState<ParsedBid | null>(null);
+  const [sheetIdx, setSheetIdx] = useState(0);
   const [lines, setLines] = useState<ImportedBidLine[]>([]);
+  const [statedTotal, setStatedTotal] = useState<number | null>(null);
   const [name, setName] = useState('');
   const [location, setLocation] = useState('');
   const [areaSf, setAreaSf] = useState('');
   const [addMarkup, setAddMarkup] = useState(false);
-  const [reading, setReading] = useState(false);
+  const [reading, setReading] = useState<'' | 'file' | 'ai'>('');
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState(false);
 
+  const fileName = file?.name ?? '';
+
+  const pickSheet = (p: ParsedBid, idx: number) => {
+    const sheet: BidSheet = idx === ALL ? combineSheets(p.sheets) : p.sheets[idx];
+    setSheetIdx(idx);
+    setLines(sheet.lines.map((l) => ({ ...l })));
+    setStatedTotal(sheet.statedTotal);
+  };
+
+  const load = (f: File, p: ParsedBid) => {
+    setFile(f);
+    setParsed(p);
+    pickSheet(p, p.best);
+    if (!name || name === fileName.replace(/\.[^.]+$/, '')) setName(f.name.replace(/\.[^.]+$/, ''));
+  };
+
+  const readWithAi = async (f: File) => {
+    setReading('ai');
+    try {
+      const p = await readBidWithAi(f);
+      load(f, p);
+      toast.success(`AI read ${p.sheets[0].lines.length} lines from the bid. Check them before saving.`);
+    } catch (e) {
+      toast.error((e as Error).message || 'The AI could not read this bid.');
+    } finally {
+      setReading('');
+    }
+  };
+
   const handleFile = async (f?: File) => {
     if (!f) return;
-    setReading(true);
+    if (isImageFile(f)) return readWithAi(f);
+    setReading('file');
     try {
-      const parsed = await parseBidFile(f);
-      setLines(parsed);
-      setFileName(f.name);
-      if (!name) setName(f.name.replace(/\.[^.]+$/, ''));
+      load(f, await parseBidFile(f));
     } catch (e) {
-      toast.error((e as Error).message || 'This file could not be read.');
+      // Scans and odd layouts: fall back to reading the bid with AI.
+      toast.message(`${(e as Error).message || 'This file could not be read directly.'} Reading it with AI instead…`);
+      setReading('');
+      return readWithAi(f);
     } finally {
-      setReading(false);
+      setReading((r) => (r === 'file' ? '' : r));
     }
   };
 
@@ -61,7 +151,14 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     return Number.isFinite(n) ? n : 0;
   };
 
+  const addLine = () =>
+    setLines((ls) => [
+      ...ls,
+      { group_key: 'building', section_name: ls[ls.length - 1]?.section_name || 'General', name: '', quantity: 1, unit: 'LS', unit_cost: 0, amount: 0 },
+    ]);
+
   const lineTotal = importedBidTotal(lines);
+  const check = totalCheck(lineTotal, statedTotal);
   const settings = addMarkup ? STANDARD : NONE;
   const bid = useMemo(
     () =>
@@ -74,8 +171,11 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
   );
 
   const reset = () => {
+    setFile(null);
+    setParsed(null);
+    setSheetIdx(0);
     setLines([]);
-    setFileName('');
+    setStatedTotal(null);
     setName('');
     setLocation('');
     setAreaSf('');
@@ -88,6 +188,8 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     setSaving(true);
     try {
       const { data: userData } = await supabase.auth.getUser();
+      const sheetNote = parsed && parsed.sheets.length > 1 ? `, ${sheetIdx === ALL ? 'all sheets' : `sheet "${parsed.sheets[sheetIdx].name}"`}` : '';
+      const readNote = parsed?.method === 'ai' ? ', read with AI' : '';
       const { data: est, error } = await supabase
         .from('estimates')
         .insert({
@@ -95,8 +197,8 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
           name: name.trim() || fileName.replace(/\.[^.]+$/, '') || 'Uploaded bid',
           location: location.trim() || null,
           area_sf: Number(areaSf) || 0,
-          scope_summary: `Uploaded from an existing bid (${fileName}).`,
-          notes: null,
+          scope_summary: `Uploaded from an existing bid (${fileName}${sheetNote}${readNote}).`,
+          notes: parsed?.notes.length ? `Noted while reading the bid:\n- ${parsed.notes.join('\n- ')}` : null,
           created_by: userData?.user?.id ?? null,
           ...settings,
         } as any)
@@ -119,21 +221,22 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
   };
 
   const cell = 'h-8 px-2 text-sm';
+  const busy = !!reading || saving;
 
   return (
     <Card ref={ref} className="scroll-mt-20 overflow-hidden">
-      <div className="border-b bg-muted/30 px-6 py-4">
+      <div className="border-b bg-muted/30 px-4 py-4 sm:px-6">
         <h2 className="font-semibold">Upload an existing bid</h2>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          Already have a bid in Excel or PDF? Upload it and its lines become an estimate here. You can check and change every line before it is saved.
+          Already have a bid in Excel or PDF? Upload it instead of plans and its lines become an estimate here. You can check and change every line before it is saved.
         </p>
       </div>
 
-      <div className="space-y-4 p-6">
+      <div className="space-y-4 p-4 sm:p-6">
         <input
           ref={fileRef}
           type="file"
-          accept=".xlsx,.xls,.csv,.pdf"
+          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.webp"
           className="hidden"
           onChange={(e) => {
             handleFile(e.target.files?.[0]);
@@ -141,10 +244,10 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
           }}
         />
 
-        {!lines.length ? (
+        {!lines.length && !parsed ? (
           <button
             type="button"
-            disabled={reading}
+            disabled={busy}
             onClick={() => fileRef.current?.click()}
             onDragOver={(e) => {
               e.preventDefault();
@@ -159,24 +262,100 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             className={cn(
               'flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 text-center transition-colors',
               dragging ? 'border-orange-500 bg-orange-500/5' : 'border-muted-foreground/25 hover:border-orange-500/50 hover:bg-muted/40',
-              reading && 'cursor-wait opacity-60'
+              busy && 'cursor-wait opacity-60'
             )}
           >
+            {reading && <Loader2 className="mb-2 h-5 w-5 animate-spin text-orange-500" />}
             <span className="text-sm font-medium">
-              {reading ? 'Reading the bid…' : dragging ? 'Drop the bid file here' : 'Drag a bid file here, or click to browse'}
+              {reading === 'ai'
+                ? 'Reading the bid with AI… this can take a minute'
+                : reading
+                  ? 'Reading the bid…'
+                  : dragging
+                    ? 'Drop the bid file here'
+                    : 'Drag a bid file here, or click to browse'}
             </span>
-            <span className="mt-1 text-xs text-muted-foreground">Excel (.xlsx, .xls), CSV or PDF</span>
+            <span className="mt-1 text-xs text-muted-foreground">Excel (.xlsx, .xls), CSV or PDF. Scanned PDFs and photos are read with AI.</span>
           </button>
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span className="text-muted-foreground">
-                {fileName}: {lines.length} line{lines.length === 1 ? '' : 's'} found
+                {fileName}: {lines.length} line{lines.length === 1 ? '' : 's'}
+                {parsed?.method === 'ai' && (
+                  <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-xs font-medium text-violet-700 dark:text-violet-300">
+                    <Sparkles className="h-3 w-3" /> Read with AI
+                  </span>
+                )}
               </span>
-              <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()} disabled={saving || reading}>
-                Choose a different file
-              </Button>
+              <div className="flex flex-wrap gap-1">
+                {file && parsed?.method === 'file' && (
+                  <Button variant="ghost" size="sm" onClick={() => readWithAi(file)} disabled={busy}>
+                    {reading === 'ai' ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Sparkles className="mr-1 h-4 w-4" />}
+                    {reading === 'ai' ? 'Reading with AI…' : 'Read with AI instead'}
+                  </Button>
+                )}
+                <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}>
+                  Choose a different file
+                </Button>
+              </div>
             </div>
+
+            {parsed && parsed.sheets.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <Label htmlFor="bid-import-sheet">Sheet</Label>
+                <select
+                  id="bid-import-sheet"
+                  className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                  value={sheetIdx}
+                  onChange={(e) => pickSheet(parsed, Number(e.target.value))}
+                >
+                  {parsed.sheets.map((s, i) => (
+                    <option key={i} value={i}>
+                      {s.name} ({s.lines.length} lines, {currency2(importedBidTotal(s.lines))})
+                    </option>
+                  ))}
+                  <option value={ALL}>All sheets combined</option>
+                </select>
+                <span className="text-xs text-muted-foreground">
+                  This workbook has priced lines on {parsed.sheets.length} sheets. Pick the one that holds the bid, or combine them if each sheet is a separate part.
+                </span>
+              </div>
+            )}
+
+            {check.state === 'match' && (
+              <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-sm">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                <span>The lines add up to the bid's own total of {currency2(statedTotal ?? 0)}.</span>
+              </div>
+            )}
+            {check.state === 'mismatch' && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  The bid's total is {currency2(statedTotal ?? 0)} but these lines add up to {currency2(lineTotal)} ({check.difference > 0 ? 'over' : 'short'} by{' '}
+                  {currency2(Math.abs(check.difference))}). Check for missing or doubled lines
+                  {parsed?.method === 'file' ? ', or use "Read with AI instead".' : '.'}
+                </span>
+              </div>
+            )}
+            {check.state === 'unknown' && lines.length > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
+                <Info className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>No total row was found on the bid, so compare the line total ({currency2(lineTotal)}) with your bid before saving.</span>
+              </div>
+            )}
+            {!!parsed?.notes.length && (
+              <div className="rounded-lg border bg-muted/30 p-3 text-sm">
+                <p className="font-medium">Left out or unclear on the bid</p>
+                <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">
+                  {parsed.notes.map((n, i) => (
+                    <li key={i}>{n}</li>
+                  ))}
+                </ul>
+                <p className="mt-1 text-xs text-muted-foreground">These are saved in the estimate notes. Add any you want priced with "Add a line".</p>
+              </div>
+            )}
 
             <div className="grid gap-4 md:grid-cols-3">
               <div>
@@ -194,15 +373,15 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             </div>
 
             <div className="max-h-[32rem] overflow-auto rounded-lg border">
-              <table className="w-full min-w-[980px] table-fixed text-sm">
+              <table className="w-full min-w-[1000px] table-fixed text-sm">
                 <colgroup>
                   <col />
-                  <col className="w-[190px]" />
-                  <col className="w-[190px]" />
+                  <col className="w-[180px]" />
+                  <col className="w-[180px]" />
                   <col className="w-[96px]" />
                   <col className="w-[72px]" />
                   <col className="w-[112px]" />
-                  <col className="w-[128px]" />
+                  <col className="w-[132px]" />
                   <col className="w-[84px]" />
                 </colgroup>
                 <thead className="sticky top-0 z-10 bg-muted text-left text-xs uppercase tracking-wide text-muted-foreground">
@@ -221,7 +400,17 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                   {lines.map((l, i) => (
                     <tr key={i}>
                       <td className="p-1">
-                        <Input aria-label="Scope" className={cell} value={l.name} onChange={(e) => update(i, { name: e.target.value })} />
+                        <Input
+                          aria-label="Scope"
+                          className={cell}
+                          value={l.name}
+                          placeholder="Scope of work"
+                          onChange={(e) => update(i, { name: e.target.value })}
+                          onBlur={(e) => {
+                            // A new line gets sorted once it has a name.
+                            if (!l.amount && e.target.value.trim()) update(i, { group_key: guessGroup(l.section_name, e.target.value) });
+                          }}
+                        />
                       </td>
                       <td className="p-1">
                         <Input
@@ -272,7 +461,21 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                           }}
                         />
                       </td>
-                      <td className="p-2 text-right font-medium tabular-nums">{currency2(l.amount)}</td>
+                      <td className="p-1">
+                        <Input
+                          aria-label="Amount"
+                          className={cn(cell, 'text-right font-medium')}
+                          type="number"
+                          step="0.01"
+                          value={l.amount}
+                          onChange={(e) => {
+                            // Typing the amount keeps the quantity and works the unit cost back out.
+                            const a = num(e.target.value);
+                            const q = Number(l.quantity) || 1;
+                            update(i, { amount: a, quantity: q, unit: l.unit || 'LS', unit_cost: a / q });
+                          }}
+                        />
+                      </td>
                       <td className="p-1 text-right">
                         <Button variant="ghost" size="sm" className="h-8 text-destructive" onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}>
                           Remove
@@ -283,6 +486,9 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                 </tbody>
               </table>
             </div>
+            <Button variant="outline" size="sm" onClick={addLine} disabled={busy}>
+              <Plus className="mr-1 h-4 w-4" /> Add a line
+            </Button>
 
             <label className="flex items-start gap-2 text-sm">
               <Checkbox className="mt-0.5" checked={addMarkup} onCheckedChange={(v) => setAddMarkup(!!v)} />
@@ -295,7 +501,7 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             </label>
 
             <div className="flex flex-wrap items-center gap-3">
-              <Button onClick={save} disabled={saving || !lines.length} className="bg-orange-500 text-white hover:bg-orange-600">
+              <Button onClick={save} disabled={busy || !lines.length} className="bg-orange-500 text-white hover:bg-orange-600">
                 {saving ? 'Saving…' : 'Save as estimate'}
               </Button>
               <Button variant="ghost" onClick={reset} disabled={saving}>Cancel</Button>
