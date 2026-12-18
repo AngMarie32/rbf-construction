@@ -7,7 +7,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
-import { AlertTriangle, CheckCircle2, Info, Loader2, Plus, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FileText, Info, Loader2, Plus, Sparkles, X } from 'lucide-react';
 import { GROUP_LABELS, GROUP_ORDER, currency2, rollup, type EstimateLine } from '@/utils/estimateMath';
 import {
   BidSheet,
@@ -96,7 +96,9 @@ async function readBidWithAi(file: File): Promise<ParsedBid> {
 /** Upload an existing bid (Excel, CSV, PDF or a photo), review the lines and save it as an estimate. */
 export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onSaved }, ref) => {
   const fileRef = useRef<HTMLInputElement>(null);
-  const [file, setFile] = useState<File | null>(null);
+  // Files picked but not read yet, then the files the current lines came from.
+  const [queue, setQueue] = useState<File[]>([]);
+  const [files, setFiles] = useState<File[]>([]);
   const [parsed, setParsed] = useState<ParsedBid | null>(null);
   const [sheetIdx, setSheetIdx] = useState(0);
   const [lines, setLines] = useState<ImportedBidLine[]>([]);
@@ -113,7 +115,8 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState(false);
 
-  const fileName = file?.name ?? '';
+  const fileName = files.map((f) => f.name).join(', ');
+  const [progress, setProgress] = useState('');
 
   const pickSheet = (p: ParsedBid, idx: number) => {
     const sheet: BidSheet = idx === ALL ? combineSheets(p.sheets) : p.sheets[idx];
@@ -123,41 +126,75 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     setBidTotalText(sheet.statedTotal != null ? String(Math.round(sheet.statedTotal * 100) / 100) : '');
   };
 
-  const load = (f: File, p: ParsedBid) => {
-    setFile(f);
+  const load = (fs: File[], p: ParsedBid) => {
+    setFiles(fs);
+    setQueue([]);
     setTotalOnly(false);
     setParsed(p);
     pickSheet(p, p.best);
-    if (!name || name === fileName.replace(/\.[^.]+$/, '')) setName(f.name.replace(/\.[^.]+$/, ''));
+    if (!name) setName(fs[0].name.replace(/\.[^.]+$/, ''));
   };
 
-  const readWithAi = async (f: File) => {
-    setReading('ai');
+  /** Adds picked or dropped files to the list waiting to be read (no reading yet). */
+  const addToQueue = (list?: FileList | File[] | null) => {
+    const picked = Array.from(list ?? []);
+    if (!picked.length) return;
+    setQueue((q) => {
+      const seen = new Set(q.map((f) => `${f.name}|${f.size}`));
+      return [...q, ...picked.filter((f) => !seen.has(`${f.name}|${f.size}`))];
+    });
+  };
+
+  /** Reads one file in the browser, falling back to AI for scans, photos and odd layouts. */
+  const readOne = async (f: File, forceAi: boolean): Promise<ParsedBid> => {
+    if (forceAi || isImageFile(f)) {
+      setReading('ai');
+      return readBidWithAi(f);
+    }
     try {
-      const p = await readBidWithAi(f);
-      load(f, p);
-      toast.success(`AI read ${p.sheets[0].lines.length} lines from the bid. Check them before saving.`);
+      setReading('file');
+      return await parseBidFile(f);
     } catch (e) {
-      toast.error((e as Error).message || 'The AI could not read this bid.');
-    } finally {
-      setReading('');
+      toast.message(`${f.name}: ${(e as Error).message || 'could not be read directly.'} Reading it with AI instead…`);
+      setReading('ai');
+      return readBidWithAi(f);
     }
   };
 
-  const handleFile = async (f?: File) => {
-    if (!f) return;
-    if (isImageFile(f)) return readWithAi(f);
-    setReading('file');
-    try {
-      load(f, await parseBidFile(f));
-    } catch (e) {
-      // Scans and odd layouts: fall back to reading the bid with AI.
-      toast.message(`${(e as Error).message || 'This file could not be read directly.'} Reading it with AI instead…`);
-      setReading('');
-      return readWithAi(f);
-    } finally {
-      setReading((r) => (r === 'file' ? '' : r));
+  /** Reads every file and puts their lines together. Each file (and each sheet of a workbook) can be picked or combined. */
+  const readAll = async (fs: File[], forceAi = false) => {
+    if (!fs.length) return;
+    const results: { file: File; bid: ParsedBid }[] = [];
+    const failed: string[] = [];
+    for (let i = 0; i < fs.length; i++) {
+      setProgress(fs.length > 1 ? `file ${i + 1} of ${fs.length}: ${fs[i].name}` : fs[i].name);
+      try {
+        results.push({ file: fs[i], bid: await readOne(fs[i], forceAi) });
+      } catch (e) {
+        failed.push(`${fs[i].name}: ${(e as Error).message || 'could not be read'}`);
+      }
     }
+    setReading('');
+    setProgress('');
+    if (failed.length) toast.error(`Not read: ${failed.join('; ')}`);
+    if (!results.length) return;
+    const multi = results.length > 1;
+    const sheets = results.flatMap(({ file, bid }) =>
+      bid.sheets.map((sh) => ({
+        ...sh,
+        name: !multi ? sh.name : bid.sheets.length > 1 ? `${file.name} · ${sh.name}` : file.name,
+      }))
+    );
+    const merged: ParsedBid = {
+      sheets,
+      // One file: its best sheet. Several files: all of them combined.
+      best: multi ? ALL : results[0].bid.best,
+      notes: results.flatMap(({ file, bid }) => bid.notes.map((n) => (multi ? `${file.name}: ${n}` : n))),
+      method: results.some((r) => r.bid.method === 'ai') ? 'ai' : 'file',
+    };
+    load(results.map((r) => r.file), merged);
+    const count = merged.best === ALL ? combineSheets(sheets).lines.length : sheets[merged.best].lines.length;
+    toast.success(`${count} lines read from ${results.length} file${multi ? 's' : ''}. Check them before saving.`);
   };
 
   const update = (i: number, patch: Partial<ImportedBidLine>) =>
@@ -193,7 +230,8 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
   );
 
   const reset = () => {
-    setFile(null);
+    setFiles([]);
+    setQueue([]);
     setParsed(null);
     setSheetIdx(0);
     setLines([]);
@@ -204,6 +242,16 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
     setAddMarkup(false);
     setExact(true);
     setBidTotalText('');
+    setTotalOnly(false);
+  };
+
+  /** Back to the file list (keeping the files already used) so files can be added or removed, then read again. */
+  const editFiles = () => {
+    setQueue(files);
+    setFiles([]);
+    setParsed(null);
+    setLines([]);
+    setStatedTotal(null);
     setTotalOnly(false);
   };
 
@@ -281,10 +329,11 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
         <input
           ref={fileRef}
           type="file"
+          multiple
           accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.webp"
           className="hidden"
           onChange={(e) => {
-            handleFile(e.target.files?.[0]);
+            addToQueue(e.target.files);
             e.target.value = '';
           }}
         />
@@ -303,7 +352,7 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             onDrop={(e) => {
               e.preventDefault();
               setDragging(false);
-              handleFile(e.dataTransfer.files?.[0]);
+              addToQueue(e.dataTransfer.files);
             }}
             className={cn(
               'flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 text-center transition-colors',
@@ -314,15 +363,51 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
             {reading && <Loader2 className="mb-2 h-5 w-5 animate-spin text-orange-500" />}
             <span className="text-sm font-medium">
               {reading === 'ai'
-                ? 'Reading the bid with AI… this can take a minute'
+                ? `Reading with AI… this can take a minute${progress ? ` (${progress})` : ''}`
                 : reading
-                  ? 'Reading the bid…'
+                  ? `Reading${progress ? ` ${progress}` : ''}…`
                   : dragging
-                    ? 'Drop the bid file here'
-                    : 'Drag a bid file here, or click to browse'}
+                    ? 'Drop the bid files here'
+                    : queue.length
+                      ? 'Add more files: drag them here or click to browse'
+                      : 'Drag bid files here, or click to browse'}
             </span>
-            <span className="mt-1 text-xs text-muted-foreground">Excel (.xlsx, .xls), CSV or PDF. Scanned PDFs and photos are read with AI.</span>
+            <span className="mt-1 text-xs text-muted-foreground">
+              Add as many files as the bid has (Excel, CSV, PDF or photos), then click Read. Scanned PDFs and photos are read with AI.
+            </span>
           </button>
+          {queue.length > 0 && (
+            <div className="rounded-lg border">
+              <ul className="divide-y text-sm">
+                {queue.map((f, i) => (
+                  <li key={`${f.name}-${f.size}`} className="flex items-center gap-2 px-3 py-2">
+                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1 truncate">{f.name}</span>
+                    <span className="shrink-0 text-xs text-muted-foreground">{f.size < 1024 * 1024 ? `${Math.max(1, Math.round(f.size / 1024))} KB` : `${(f.size / 1024 / 1024).toFixed(1)} MB`}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2"
+                      aria-label={`Remove ${f.name}`}
+                      disabled={busy}
+                      onClick={() => setQueue((q) => q.filter((_, j) => j !== i))}
+                    >
+                      <X className="h-4 w-4" />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+              <div className="flex flex-wrap items-center gap-2 border-t bg-muted/30 px-3 py-2">
+                <Button onClick={() => readAll(queue)} disabled={busy} className="bg-orange-500 text-white hover:bg-orange-600">
+                  {reading ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
+                  {reading ? 'Reading…' : `Read ${queue.length} file${queue.length === 1 ? '' : 's'}`}
+                </Button>
+                <Button variant="ghost" onClick={() => setQueue([])} disabled={busy}>
+                  Clear
+                </Button>
+              </div>
+            </div>
+          )}
           <p className="text-center text-sm text-muted-foreground">
             Only have the bid amount?{' '}
             <button type="button" className="font-medium text-orange-600 underline-offset-2 hover:underline" onClick={startTotalOnly} disabled={busy}>
@@ -334,7 +419,7 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span className="text-muted-foreground">
-                {totalOnly && !fileName ? 'Starting from the bid total' : `${fileName}: ${lines.length} line${lines.length === 1 ? '' : 's'}`}
+                {totalOnly && !fileName ? 'Starting from the bid total' : `${files.length > 1 ? `${files.length} files` : fileName}: ${lines.length} line${lines.length === 1 ? '' : 's'}`}
                 {parsed?.method === 'ai' && (
                   <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-xs font-medium text-violet-700 dark:text-violet-300">
                     <Sparkles className="h-3 w-3" /> Read with AI
@@ -342,21 +427,21 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                 )}
               </span>
               <div className="flex flex-wrap gap-1">
-                {file && parsed?.method === 'file' && (
-                  <Button variant="ghost" size="sm" onClick={() => readWithAi(file)} disabled={busy}>
+                {files.length > 0 && parsed?.method === 'file' && (
+                  <Button variant="ghost" size="sm" onClick={() => readAll(files, true)} disabled={busy}>
                     {reading === 'ai' ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Sparkles className="mr-1 h-4 w-4" />}
                     {reading === 'ai' ? 'Reading with AI…' : 'Read with AI instead'}
                   </Button>
                 )}
-                <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}>
-                  Choose a different file
+                <Button variant="ghost" size="sm" onClick={editFiles} disabled={busy}>
+                  Add or change files
                 </Button>
               </div>
             </div>
 
             {parsed && parsed.sheets.length > 1 && (
               <div className="flex flex-wrap items-center gap-2 text-sm">
-                <Label htmlFor="bid-import-sheet">Sheet</Label>
+                <Label htmlFor="bid-import-sheet">{files.length > 1 ? 'Use' : 'Sheet'}</Label>
                 <select
                   id="bid-import-sheet"
                   className="h-9 rounded-md border border-input bg-background px-2 text-sm"
@@ -368,10 +453,10 @@ export const ImportBidCard = forwardRef<HTMLDivElement, Props>(({ companyId, onS
                       {s.name} ({s.lines.length} lines, {currency2(importedBidTotal(s.lines))})
                     </option>
                   ))}
-                  <option value={ALL}>All sheets combined</option>
+                  <option value={ALL}>{files.length > 1 ? 'All files combined' : 'All sheets combined'}</option>
                 </select>
                 <span className="text-xs text-muted-foreground">
-                  This workbook has priced lines on {parsed.sheets.length} sheets. Pick the one that holds the bid, or combine them if each sheet is a separate part.
+                  {files.length > 1 ? `Lines from ${files.length} files are combined. Pick one file or sheet to use only that part.` : `This workbook has priced lines on ${parsed.sheets.length} sheets. Pick the one that holds the bid, or combine them if each sheet is a separate part.`}
                 </span>
               </div>
             )}
