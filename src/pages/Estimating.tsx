@@ -22,6 +22,7 @@ import { TRADES, excludedTradeOf, tradesFromNotes } from '@/lib/estimateTrades';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Checkbox } from '@/components/ui/checkbox';
 import { toast } from 'sonner';
+import { ImportBidCard } from '@/components/estimating/ImportBidCard';
 
 interface EstimateRow {
   id: string;
@@ -48,6 +49,7 @@ export default function Estimating() {
   const companyId = selectedIds.length === 1 ? selectedIds[0] : null;
   const fileRef = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<HTMLDivElement>(null);
+  const bidRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
   const [confirmDelete, setConfirmDelete] = useState<EstimateRow | null>(null);
 
@@ -514,6 +516,9 @@ export default function Estimating() {
               <button type="button" className={heroButtonPrimary} onClick={() => uploadRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
                 <CloudUpload className="h-4 w-4" /> Upload plans
               </button>
+              <button type="button" className={heroButton} onClick={() => bidRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+                <Upload className="h-4 w-4" /> Upload existing bid
+              </button>
               <Link to="/cost-database" className={heroButton}>
                 <Database className="h-4 w-4" /> Cost database
               </Link>
@@ -753,6 +758,8 @@ export default function Estimating() {
             </div>
           </div>
         </Card>
+
+        <ImportBidCard ref={bidRef} companyId={companyId} onSaved={(id) => navigate(`/estimating/${id}`)} />
 
         <div>
           <h2 className="mb-3 font-semibold">Estimates</h2>
