@@ -426,11 +426,14 @@ function drawG703(pdf: jsPDF, d: PayAppDoc, startPage: number, totalPages: numbe
     F.f(7.2, 'bold');
     pdf.text(`PROJECT: ${d.project.name}`, M + bw + 8, by + 15.4);
 
-    // Table header: WORK COMPLETED over F-H, letters row, labels row
+    // Table header: WORK COMPLETED over F and G only (from previous application, this period), as on the AIA form;
+    // then the letters row and the labels row.
     let y = by + bh + 4;
     F.box(M, y, cw, 4.4 + 4.6 + 12, 0.3);
     F.f(7, 'bold');
-    pdf.text('WORK COMPLETED', (xs[5] + xs[8]) / 2, y + 3.1, { align: 'center' });
+    pdf.text('WORK COMPLETED', (xs[5] + xs[7]) / 2, y + 3.1, { align: 'center' });
+    F.line(xs[5], y, xs[5], y + 4.4, 0.3);
+    F.line(xs[7], y, xs[7], y + 4.4, 0.3);
     y += 4.4;
     pdf.setFillColor(243, 244, 246);
     pdf.rect(M, y, cw, 4.6 + 12, 'F');

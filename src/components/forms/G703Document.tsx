@@ -243,8 +243,9 @@ export function G703Document({ project, formData, sovItems, companyInfo }: G703D
               {/* Header rows */}
               <tr className="text-center font-bold">
                 <th className="p-1" colSpan={5}></th>
-                <th className="p-1 border-b-0" colSpan={3}>WORK COMPLETED</th>
-                <th className="p-1" colSpan={4}></th>
+                {/* As on the AIA form: WORK COMPLETED spans only "from previous application" and "this period". */}
+                <th className="border-l border-r border-black p-1" colSpan={2}>WORK COMPLETED</th>
+                <th className="p-1" colSpan={5}></th>
               </tr>
               <tr className="bg-gray-100 text-center font-bold border-t border-black">
                 <th className="border-l border-r border-b border-black p-1" style={{ width: '6%' }}>A</th>
