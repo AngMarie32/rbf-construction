@@ -20,6 +20,8 @@ interface G703DocumentProps {
   };
 }
 
+const m = (n: number) => `$${(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
 export function G703Document({ project, formData, sovItems, companyInfo }: G703DocumentProps) {
   const [breakdownLevel, setBreakdownLevel] = useState<'line-items' | 'category' | 'division'>('line-items');
 
@@ -145,9 +147,7 @@ export function G703Document({ project, formData, sovItems, companyInfo }: G703D
       const exportData = displayItems.map(item => ({
         'Item #': item.itemNumber,
         'Description': item.displayDescription,
-        'Scheduled Value': item.scheduledValue,
-        'Change Orders': item.changeOrders,
-        'Total Contract': (item.scheduledValue || 0) + (item.changeOrders || 0),
+        'Scheduled Value': (item.scheduledValue || 0) + (item.changeOrders || 0),
         'From Previous': item.previousApplications,
         'This Period': item.thisPeriod,
         'Materials Stored': item.materialsStored,
@@ -240,40 +240,33 @@ export function G703Document({ project, formData, sovItems, companyInfo }: G703D
         <div className="border border-black">
           <table className="w-full border-collapse text-xs">
             <thead>
-              {/* Header rows */}
-              <tr className="text-center font-bold">
-                <th className="p-1" colSpan={5}></th>
-                {/* As on the AIA form: WORK COMPLETED spans only "from previous application" and "this period". */}
-                <th className="border-l border-r border-black p-1" colSpan={2}>WORK COMPLETED</th>
-                <th className="p-1" colSpan={5}></th>
+              {/* Same layout as the AIA G703: letters row, then labels; WORK COMPLETED is a band over D and E only,
+                  G sits over both "total completed" and "%", and change orders are included in C (scheduled value). */}
+              <tr className="bg-gray-100 text-center font-bold">
+                <th className="border border-black p-1" style={{ width: '5%' }}>A</th>
+                <th className="border border-black p-1" style={{ width: '23%' }}>B</th>
+                <th className="border border-black p-1" style={{ width: '10%' }}>C</th>
+                <th className="border border-black p-1" style={{ width: '10%' }}>D</th>
+                <th className="border border-black p-1" style={{ width: '10%' }}>E</th>
+                <th className="border border-black p-1" style={{ width: '10%' }}>F</th>
+                <th className="border border-black p-1" colSpan={2} style={{ width: '16%' }}>G</th>
+                <th className="border border-black p-1" style={{ width: '9%' }}>H</th>
+                <th className="border border-black p-1" style={{ width: '7%' }}>I</th>
               </tr>
-              <tr className="bg-gray-100 text-center font-bold border-t border-black">
-                <th className="border-l border-r border-b border-black p-1" style={{ width: '6%' }}>A</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '22%' }}>B</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>C</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>D</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>E</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>F</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>G</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>H</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>I</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '6%' }}>J</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>K</th>
-                <th className="border-r border-b border-black p-1" style={{ width: '8%' }}>L</th>
+              <tr className="bg-gray-100 text-center text-[9px] leading-tight">
+                <th className="border border-black p-1 font-normal" rowSpan={2}>ITEM<br />NO.</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>DESCRIPTION OF WORK</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>SCHEDULED<br />VALUE</th>
+                <th className="border border-black p-1 font-bold" colSpan={2}>WORK COMPLETED</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>MATERIALS<br />PRESENTLY<br />STORED<br />(NOT IN<br />D OR E)</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>TOTAL<br />COMPLETED<br />AND STORED<br />TO DATE<br />(D+E+F)</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>%<br />(G ÷ C)</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>BALANCE<br />TO<br />FINISH<br />(C - G)</th>
+                <th className="border border-black p-1 font-normal" rowSpan={2}>RETAINAGE<br />(IF VARIABLE<br />RATE)</th>
               </tr>
-              <tr className="bg-gray-100 text-center text-xs">
-                <th className="border-l border-r border-b border-black p-1 h-12 align-bottom">ITEM<br />NO.</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">DESCRIPTION OF WORK</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">SCHEDULED<br />VALUE</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">CHANGE<br />ORDERS</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">TOTAL<br />CONTRACT</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">FROM<br />PREVIOUS<br />APPLICATION</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">THIS PERIOD</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">MATERIALS<br />PRESENTLY<br />STORED</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">TOTAL<br />COMPLETED<br />AND STORED TO DATE</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">%<br />COMPLETE</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">BALANCE TO<br />FINISH</th>
-                <th className="border-r border-b border-black p-1 h-12 align-bottom">RETAINAGE</th>
+              <tr className="bg-gray-100 text-center text-[9px] leading-tight">
+                <th className="border border-black p-1 font-normal">FROM PREVIOUS<br />APPLICATION<br />(D + E)</th>
+                <th className="border border-black p-1 font-normal">THIS PERIOD</th>
               </tr>
             </thead>
             <tbody>
@@ -283,56 +276,49 @@ export function G703Document({ project, formData, sovItems, companyInfo }: G703D
                 const percentComplete = totalContract > 0 ? ((totalCompleted / totalContract) * 100) : 0;
                 const balanceToFinish = totalContract - totalCompleted;
                 const retainage = totalCompleted * (formData.retainagePercentage / 100);
-                
                 return (
                   <tr key={item.id || index} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
                     <td className="border-l border-r border-black p-1 text-center text-xs">{item.itemNumber}</td>
                     <td className="border-r border-black p-1 text-xs" style={{ wordWrap: 'break-word', maxWidth: '200px' }}>{item.displayDescription}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${(item.scheduledValue || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${(item.changeOrders || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${totalContract.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${(item.previousApplications || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${(item.thisPeriod || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${(item.materialsStored || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${totalCompleted.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(totalContract)}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(item.previousApplications)}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(item.thisPeriod)}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(item.materialsStored)}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(totalCompleted)}</td>
                     <td className="border-r border-black p-1 text-right text-xs">{percentComplete.toFixed(2)}%</td>
-                    <td className="border-r border-black p-1 text-right text-xs">${balanceToFinish.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                    <td className="border-r p-1 text-right text-xs">${retainage.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(balanceToFinish)}</td>
+                    <td className="border-r border-black p-1 text-right text-xs">{m(retainage)}</td>
                   </tr>
                 );
               })}
-              
+
               {/* Contingency Row if needed */}
               {totals.contingencyValue > 0 && (
                 <tr className="bg-blue-50">
                   <td className="border-l border-r border-black p-1 text-center text-xs">C</td>
                   <td className="border-r border-black p-1 text-xs">Contingency</td>
-                  <td className="border-r border-black p-1 text-right text-xs">${totals.contingencyValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                  <td className="border-r border-black p-1 text-right text-xs">$0.00</td>
-                  <td className="border-r border-black p-1 text-right text-xs">${totals.contingencyValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                  <td className="border-r border-black p-1 text-right text-xs">{m(totals.contingencyValue)}</td>
                   <td className="border-r border-black p-1 text-right text-xs">$0.00</td>
                   <td className="border-r border-black p-1 text-right text-xs">$0.00</td>
                   <td className="border-r border-black p-1 text-right text-xs">$0.00</td>
                   <td className="border-r border-black p-1 text-right text-xs">$0.00</td>
                   <td className="border-r border-black p-1 text-right text-xs">0.00%</td>
-                  <td className="border-r border-black p-1 text-right text-xs">${totals.contingencyValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                  <td className="border-r p-1 text-right text-xs">$0.00</td>
+                  <td className="border-r border-black p-1 text-right text-xs">{m(totals.contingencyValue)}</td>
+                  <td className="border-r border-black p-1 text-right text-xs">$0.00</td>
                 </tr>
               )}
-              
+
               {/* Totals Row */}
-              <tr className="bg-gray-200 font-bold">
+              <tr className="bg-gray-200 font-bold border-t border-black">
                 <td className="border-l border-r border-black p-1 text-center text-xs" colSpan={2}>GRAND TOTALS</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalScheduledValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalChangeOrders.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalContract.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalFromPrevious.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalThisPeriod.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalMaterials.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.totalCompleted.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.totalContract)}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.totalFromPrevious)}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.totalThisPeriod)}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.totalMaterials)}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.totalCompleted)}</td>
                 <td className="border-r border-black p-1 text-right text-xs">{totals.percentComplete.toFixed(2)}%</td>
-                <td className="border-r border-black p-1 text-right text-xs">${totals.balanceToFinish.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td className="border-r p-1 text-right text-xs">${totals.totalRetainage.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.balanceToFinish)}</td>
+                <td className="border-r border-black p-1 text-right text-xs">{m(totals.totalRetainage)}</td>
               </tr>
             </tbody>
           </table>
