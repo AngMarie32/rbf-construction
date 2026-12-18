@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { combineSheets, guessGroup, importedBidTotal, linesFromAi, parseBidRows, parseBidSheet, toEstimateLineRows, totalCheck } from './bidEstimateImport';
+import { alignGroups, wholeBid, combineSheets, guessGroup, importedBidTotal, linesFromAi, parseBidRows, parseBidSheet, toEstimateLineRows, totalCheck } from './bidEstimateImport';
 
 describe('uploading an existing bid into the Bid Estimator', () => {
   test('spreadsheet with a header keeps sections, skips totals and matches the bid total', () => {
@@ -100,5 +100,64 @@ describe('checking an uploaded bid against its own total', () => {
     expect(lines[0]).toMatchObject({ group_key: 'site', quantity: 420, unit: 'LF', unit_cost: 85, amount: 35700 });
     expect(lines[1]).toMatchObject({ section_name: 'General', quantity: 1, unit: 'LS', unit_cost: 12500, amount: 12500 });
     expect(linesFromAi('nope')).toEqual([]);
+  });
+});
+
+describe('workbooks with a summary, detail sheets and a schedule of values', () => {
+  const sheet = (name: string, rows: unknown[][]) => ({ name, ...parseBidSheet(rows) });
+  const head = ['Item', 'QTY', 'Unit', 'Price Per', 'Price Total'];
+  const sanitary = sheet('San', [['Sanitary Main'], head, ['8" SDR', 100, 'lf', 10, 1000], ['Manhole', 2, 'ea', 500, 1000]]);
+  const water = sheet('Water', [['Water Main'], head, ['6" DI', 50, 'lf', 40, 2000]]);
+  const alternates = sheet('Alternates', [head, ['Demo coop', 1, 'lsum', 500, 500]]);
+  const sov = sheet('Sched of Values', [
+    head,
+    ['8" SDR', 100, 'lf', 10, 1000],
+    ['Manhole', 2, 'ea', 500, 1000],
+    ['6" DI', 50, 'lf', 40, 2000],
+    ['Demo coop', 1, 'lsum', 500, 500],
+  ]);
+  const summary = sheet('Total Project', [
+    ['Site Work Group', 'Cost'],
+    ['Sanitary', 2000],
+    ['Water', 2000],
+    ['Alternates', 350],
+    ['Allowance', 1000],
+    ['Sub-Total', 5350],
+    ['Bond Fee (3%)', 160],
+    ['Total', 5510],
+  ]);
+
+  test('nothing is counted twice and summary-only items are added, so the bid total matches', () => {
+    const whole = wholeBid([sov, summary, sanitary, water, alternates]);
+    expect(whole.lines.filter((l) => l.name === '8" SDR')).toHaveLength(1);
+    expect(whole.lines.map((l) => l.name)).toEqual([
+      '8" SDR',
+      'Manhole',
+      '6" DI',
+      'Demo coop',
+      'Alternates: adjusted to the bid summary',
+      'Allowance',
+      'Bond Fee (3%)',
+    ]);
+    expect(whole.statedTotal).toBe(5510);
+    expect(importedBidTotal(whole.lines)).toBeCloseTo(5510, 6);
+    expect(whole.lines.find((l) => l.name === 'Allowance')?.group_key).toBe('other');
+    expect(whole.lines.find((l) => l.name === 'Manhole')?.section_name).toBe('Sanitary Main');
+    expect(whole.notes?.some((n) => n.includes('Sched of Values'))).toBe(true);
+  });
+
+  test('two identical sheets (two of the same building) are both kept', () => {
+    const a = sheet('Building A', [head, ['Roofing', 1, 'lsum', 100, 100], ['Siding', 1, 'lsum', 50, 50]]);
+    const b = sheet('Building B', [head, ['Roofing', 1, 'lsum', 100, 100], ['Siding', 1, 'lsum', 50, 50]]);
+    expect(importedBidTotal(wholeBid([a, b]).lines)).toBe(300);
+  });
+
+  test('a mostly site bid puts every line under site', () => {
+    const lines = alignGroups([
+      { group_key: 'site', section_name: 'Storm', name: 'Pipe', quantity: 1, unit: 'LS', unit_cost: 900, amount: 900 },
+      { group_key: 'building', section_name: 'Misc', name: 'Bollards', quantity: 1, unit: 'LS', unit_cost: 100, amount: 100 },
+      { group_key: 'building_gc', section_name: 'General Requirements', name: 'Mobilization', quantity: 1, unit: 'LS', unit_cost: 50, amount: 50 },
+    ]);
+    expect(lines.map((l) => l.group_key)).toEqual(['site', 'site', 'site_gc']);
   });
 });
