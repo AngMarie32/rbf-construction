@@ -6,7 +6,7 @@ import { Layout } from '@/components/layout/Layout';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Pencil, Trash2, Plus, ListChecks, Building2, Target, ClipboardList, Percent, Wallet, Landmark, Coins, FileCheck2, Import, Upload } from 'lucide-react';
+import { ChevronDown, ChevronRight, Layers, Pencil, Trash2, Plus, ListChecks, Building2, Target, ClipboardList, Percent, Wallet, Landmark, Coins, FileCheck2, Import, Upload } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { CreateSOVDialog } from '@/components/schedule/CreateSOVDialog';
@@ -21,6 +21,8 @@ import { TableCell } from '@/components/ui/table';
 import { cn } from '@/lib/utils';
 import { sendBidToSov, sovLineCounts } from '@/utils/proposalWorkflow';
 import { generateSovReport, sovCompleted, sovContract, sovPercent } from '@/utils/sovPdfExport';
+import { rollupSov, type RollupRow, type SovRollupMode } from '@/utils/sovRollup';
+import { Input } from '@/components/ui/input';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -48,6 +50,28 @@ interface SovRow {
   source_proposal_id?: string | null;
 }
 
+type SovView = RollupRow<SovRow>;
+
+const VIEW_KEY = 'sov-rollup-view';
+const readView = (): { mode: SovRollupMode; threshold: number } => {
+  try {
+    const v = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
+    return {
+      mode: ['lines', 'category', 'small'].includes(v.mode) ? v.mode : 'lines',
+      threshold: Number(v.threshold) > 0 ? Number(v.threshold) : 10000,
+    };
+  } catch {
+    return { mode: 'lines', threshold: 10000 };
+  }
+};
+
+/** "1", or "1–7" for a rolled-up row. */
+const itemLabel = (r: SovView) => {
+  if (!r.rolledUp || r.rolledUp.length < 2) return r.item_number;
+  const last = r.rolledUp[r.rolledUp.length - 1].item_number;
+  return last && last !== r.item_number ? `${r.item_number}–${last}` : r.item_number;
+};
+
 const money0 = (n: number) => (Number(n) || 0).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 const money = (n: number) => (Number(n) || 0).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
@@ -67,6 +91,25 @@ export default function ScheduleOfValues() {
   const [selectedSOVItem, setSelectedSOVItem] = useState<SovRow | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<SovRow | null>(null);
   const [confirmImport, setConfirmImport] = useState<{ total: number; billed: number } | null>(null);
+  // Display-only rollup of small lines into their categories (lines in the database are unchanged)
+  const [rollMode, setRollMode] = useState<SovRollupMode>(() => readView().mode);
+  const [threshold, setThreshold] = useState<number>(() => readView().threshold);
+  const [thresholdText, setThresholdText] = useState<string>(() => String(readView().threshold));
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    try {
+      localStorage.setItem(VIEW_KEY, JSON.stringify({ mode: rollMode, threshold }));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [rollMode, threshold]);
+  const toggleExpanded = (id: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   useEffect(() => {
     (async () => {
@@ -149,6 +192,14 @@ export default function ScheduleOfValues() {
     return { scheduled, changes, contract, completed, stored, retainage, contingency, pct: contract ? (completed / contract) * 100 : 0 };
   }, [sovItems, project]);
 
+  const viewRows = useMemo(() => rollupSov(sovItems, rollMode, threshold), [sovItems, rollMode, threshold]);
+  const rolledCount = viewRows.filter((r) => r.rolledUp).length;
+  const itemOrder = useMemo(() => new Map(viewRows.map((r, i) => [r.id, i])), [viewRows]);
+  const editLine = (r: SovRow) => {
+    setSelectedSOVItem(r);
+    setEditDialogOpen(true);
+  };
+
   const deleteItem = async (row: SovRow) => {
     const { error } = await supabase.from('sov_items').delete().eq('id', row.id);
     if (error) return toast.error(`Couldn't delete the line: ${error.message}`);
@@ -175,12 +226,13 @@ export default function ScheduleOfValues() {
   const exportCsv = () =>
     downloadCsv(
       `schedule-of-values-${(project?.name || 'project').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-      ['Item', 'Category', 'Subcategory', 'Description', 'Scheduled value', 'Change orders', 'Previous applications', 'This period', 'Materials stored', 'Completed to date', '% complete', 'Balance to finish', 'Retainage %'],
-      sovItems.map((i) => [
-        i.item_number,
+      ['Item', 'Category', 'Subcategory', 'Description', 'Lines', 'Scheduled value', 'Change orders', 'Previous applications', 'This period', 'Materials stored', 'Completed to date', '% complete', 'Balance to finish', 'Retainage %'],
+      viewRows.map((i) => [
+        itemLabel(i),
         i.category,
         i.subcategory || '',
         i.description,
+        i.rolledUp ? i.rolledUp.length : 1,
         i.scheduled_value.toFixed(2),
         i.change_orders.toFixed(2),
         i.previous_applications.toFixed(2),
@@ -189,22 +241,34 @@ export default function ScheduleOfValues() {
         sovCompleted(i).toFixed(2),
         sovPercent(i).toFixed(1),
         (sovContract(i) - sovCompleted(i)).toFixed(2),
-        i.retainage_percentage,
+        Number(i.retainage_percentage.toFixed(2)),
       ])
     );
 
-  const columns: DataTableColumn<SovRow>[] = [
-    { id: 'item', header: '#', value: (r) => r.item_number, cell: (r) => <span className="font-mono text-xs text-muted-foreground">{r.item_number}</span> },
+  const columns: DataTableColumn<SovView>[] = [
+    // Sort by position in natural item order (1, 2, … 10), not as text (1, 10, 2)
+    { id: 'item', header: '#', value: (r) => itemOrder.get(r.id) ?? 0, cell: (r) => <span className="whitespace-nowrap font-mono text-xs text-muted-foreground">{itemLabel(r)}</span> },
     {
       id: 'desc',
       header: 'Description of work',
-      value: (r) => `${r.description} ${r.category} ${r.subcategory || ''}`,
-      cell: (r) => (
-        <div className="min-w-0 max-w-sm">
-          <p className="truncate font-medium">{r.description}</p>
-          <p className="truncate text-xs text-muted-foreground">{[r.category, r.subcategory].filter(Boolean).join(' · ')}</p>
-        </div>
-      ),
+      value: (r) => `${r.description} ${r.category} ${r.subcategory || ''}${r.rolledUp ? ` ${r.rolledUp.map((l) => l.description).join(' ')}` : ''}`,
+      cell: (r) =>
+        r.rolledUp ? (
+          <div className="flex min-w-0 max-w-sm items-start gap-1.5">
+            {expanded.has(r.id) ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />}
+            <div className="min-w-0">
+              <p className="truncate font-semibold">{r.description}</p>
+              <p className="truncate text-xs text-muted-foreground">
+                {r.rolledUp.length} line{r.rolledUp.length === 1 ? '' : 's'} rolled up · {expanded.has(r.id) ? 'click to hide' : 'click to see them'}
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="min-w-0 max-w-sm">
+            <p className="truncate font-medium">{r.description}</p>
+            <p className="truncate text-xs text-muted-foreground">{[r.category, r.subcategory].filter(Boolean).join(' · ')}</p>
+          </div>
+        ),
     },
     { id: 'scheduled', header: 'Scheduled', align: 'right', value: (r) => r.scheduled_value, cell: (r) => <span className="tabular-nums">{money(r.scheduled_value)}</span> },
     {
@@ -243,18 +307,10 @@ export default function ScheduleOfValues() {
       header: '',
       align: 'right',
       noExport: true,
-      cell: (r) => (
+      cell: (r) =>
+        r.rolledUp ? null : (
         <div className="flex justify-end gap-1" onClick={(e) => e.stopPropagation()}>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8"
-            title="Edit"
-            onClick={() => {
-              setSelectedSOVItem(r);
-              setEditDialogOpen(true);
-            }}
-          >
+          <Button variant="ghost" size="icon" className="h-8 w-8" title="Edit" onClick={() => editLine(r)}>
             <Pencil className="h-4 w-4" />
           </Button>
           <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" title="Delete" onClick={() => setConfirmDelete(r)}>
@@ -293,11 +349,11 @@ export default function ScheduleOfValues() {
                   options={[
                     {
                       label: 'Schedule of Values (PDF)',
-                      hint: 'Client-ready, with progress and balance',
+                      hint: rollMode === 'lines' ? 'Client-ready, with progress and balance' : 'Client-ready, rolled up as shown',
                       format: 'pdf',
                       disabled: !sovItems.length || !project,
                       onSelect: async () => {
-                        await generateSovReport(project, sovItems, totals.contingency);
+                        await generateSovReport(project, viewRows.map((r) => ({ ...r, item_number: itemLabel(r) })), totals.contingency);
                         toast.success('Schedule of Values PDF downloaded');
                       },
                     },
@@ -403,16 +459,70 @@ export default function ScheduleOfValues() {
 
             <DataTable
               columns={columns}
-              rows={sovItems}
+              rows={viewRows}
               getRowId={(r) => r.id}
               loading={itemsLoading}
               searchPlaceholder="Search lines…"
               initialSort={{ id: 'item' }}
               pageSize={50}
-              onRowClick={(r) => {
-                setSelectedSOVItem(r);
-                setEditDialogOpen(true);
-              }}
+              onRowClick={(r) => (r.rolledUp ? toggleExpanded(r.id) : editLine(r))}
+              rowClassName={(r) => (r.rolledUp ? 'bg-muted/40' : undefined)}
+              renderExpanded={(r) =>
+                r.rolledUp && expanded.has(r.id) ? (
+                  <div className="divide-y rounded-md border bg-background">
+                    {r.rolledUp.map((l) => (
+                      <button
+                        key={l.id}
+                        type="button"
+                        onClick={() => editLine(l)}
+                        className="grid w-full grid-cols-[4rem_1fr_auto_auto_auto] items-center gap-3 px-3 py-1.5 text-left text-sm hover:bg-muted/50"
+                      >
+                        <span className="font-mono text-xs text-muted-foreground">{l.item_number}</span>
+                        <span className="truncate">{l.description}</span>
+                        <span className="tabular-nums">{money(sovContract(l))}</span>
+                        <span className="w-12 text-right text-xs tabular-nums text-muted-foreground">{sovPercent(l).toFixed(0)}%</span>
+                        <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                      </button>
+                    ))}
+                  </div>
+                ) : null
+              }
+              toolbarEnd={
+                <div className="flex flex-wrap items-center gap-2">
+                  <Layers className="h-4 w-4 text-muted-foreground" />
+                  <Select value={rollMode} onValueChange={(v) => setRollMode(v as SovRollupMode)}>
+                    <SelectTrigger className="h-9 w-[210px]" aria-label="Show">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="lines">Show every line</SelectItem>
+                      <SelectItem value="small">Roll up small lines</SelectItem>
+                      <SelectItem value="category">Roll up by category</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  {rollMode === 'small' && (
+                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      under $
+                      <Input
+                        inputMode="decimal"
+                        className="h-9 w-24"
+                        value={thresholdText}
+                        onChange={(e) => {
+                          setThresholdText(e.target.value);
+                          const n = Number(e.target.value.replace(/[$,\s]/g, ''));
+                          if (n > 0) setThreshold(n);
+                        }}
+                        aria-label="Roll up lines under this amount"
+                      />
+                    </label>
+                  )}
+                  {rollMode !== 'lines' && (
+                    <span className="text-xs text-muted-foreground">
+                      {rolledCount ? `${sovItems.length} lines shown as ${viewRows.length} rows` : 'Nothing to roll up'}
+                    </span>
+                  )}
+                </div>
+              }
               footer={(rows) =>
                 rows.length ? (
                   <>
